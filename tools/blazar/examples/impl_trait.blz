@@ -1,0 +1,35 @@
+trait Accumulator {
+    fn add(&mut self, value: u64);
+    fn total(&self) -> u64;
+}
+
+linear struct SessionToken { id: u64 }
+impl SessionToken {
+    pub fn begin(id: u64) -> Self { Self { id } }
+    pub consume fn close(self) {}
+}
+
+pub fn apply_twice(f: impl Fn(u64) -> u64, x: u64) -> u64 {
+    return f(f(x));
+}
+
+pub fn make_adder(delta: u64) -> impl Fn(u64) -> u64 {
+    return move |x| x + delta;
+}
+
+pub fn make_accumulator(start: u64) -> impl Accumulator {
+    let mut sum = start;
+    return move impl Accumulator {
+        fn add(&mut self, value: u64) { sum += value; }
+        fn total(&self) -> u64 { return sum; }
+    };
+}
+
+pub fn run_once_unit(f: impl FnOnce()) {
+    f();
+}
+
+pub fn run_linear_once(id: u64) {
+    let tok = SessionToken::begin(id);
+    run_once_unit(move || { tok.close(); });
+}

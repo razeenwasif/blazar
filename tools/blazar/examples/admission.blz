@@ -1,0 +1,10 @@
+struct Router {
+    region streaming { active_cancel: Option<CancellationToken>, active_cancel_gen: u64 }
+}
+
+pub fn install(router: view Router, tok: CancellationToken)
+    uses write(router.streaming)
+{
+    router.streaming.active_cancel_gen +%= 1;
+    router.streaming.active_cancel = Some(tok);
+}

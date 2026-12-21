@@ -1,0 +1,13 @@
+fn set_title(node: &Cell<WindowNode, ui>, title: String) uses write(ui) {
+    node.title = title;
+}
+
+pub fn rename_aliased() {
+    with domain ui {
+        let root = Cell<WindowNode, ui>::new(WindowNode::default());
+        let alias_a = &root;
+        let alias_b = &root;
+        set_title(alias_a, "Baryon".into());
+        assert_eq!(alias_b.title, "Baryon");
+    }
+}

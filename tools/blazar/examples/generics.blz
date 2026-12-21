@@ -1,0 +1,78 @@
+trait Score {
+    fn score(&self) -> u64;
+}
+
+trait Boost {
+    fn boost(&mut self, delta: u64);
+}
+
+pub struct Boxed<T> {
+    pub value: T,
+}
+
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+impl Score for u64 {
+    fn score(&self) -> u64 {
+        return self;
+    }
+}
+
+impl Boost for u64 {
+    fn boost(&mut self, delta: u64) {
+        self += delta;
+    }
+}
+
+impl<T: Score> Score for Boxed<T> {
+    fn score(&self) -> u64 {
+        return self.value.score();
+    }
+}
+
+impl<T: Boost> Boost for Boxed<T> {
+    fn boost(&mut self, delta: u64) {
+        self.value.boost(delta);
+    }
+}
+
+impl<A, B> Score for Pair<A, B>
+where
+    A: Score,
+    B: Score,
+{
+    fn score(&self) -> u64 {
+        return self.first.score() + self.second.score();
+    }
+}
+
+fn score_of<T: Score>(item: T) -> u64 {
+    return item.score();
+}
+
+fn boost_and_score<T>(mut item: T, delta: u64) -> u64
+where
+    T: Score + Boost,
+{
+    item.boost(delta);
+    return item.score();
+}
+
+fn sum_two<A: Score, B: Score>(a: A, b: B) -> u64 {
+    return a.score() + b.score();
+}
+
+pub fn run_generics_demo() -> (u64, u64, u64) {
+    let b = Boxed { value: 10 };
+    let p = Pair {
+        first: Boxed { value: 20 },
+        second: 22,
+    };
+    let s1 = score_of(p);
+    let s2 = boost_and_score::<Boxed<u64>>(b, 5);
+    let s3 = sum_two(Boxed { value: 3 }, 4);
+    return (s1, s2, s3);
+}

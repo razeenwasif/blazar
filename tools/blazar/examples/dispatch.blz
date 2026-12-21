@@ -1,0 +1,24 @@
+trait Render {
+    region appearance;
+    region geometry;
+    fn render(self: view Self) uses read(self.appearance), write(self.geometry);
+}
+
+struct Panel {
+    region config { theme: Theme }
+    region layout { dirty: bool }
+}
+
+impl Render for Panel {
+    region appearance = config;
+    region geometry   = layout;
+    fn render(self: view Self) {
+        let _ = &self.config.theme;
+        self.layout.dirty = false;
+    }
+}
+
+pub fn paint_panel(panel: &mut Panel) {
+    let mut erased = bind *panel as dyn Render;
+    erased.render();
+}

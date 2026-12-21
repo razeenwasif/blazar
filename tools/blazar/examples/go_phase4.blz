@@ -1,0 +1,76 @@
+use std::cli;
+use std::sync;
+
+pub fn parallel_count(workers: u64) -> u64 {
+    let wg: WaitGroup = WaitGroup::new();
+    let ctr: AtomicU64 = AtomicU64::new(0);
+    wg.add(workers);
+    scope {
+        let mut i: u64 = 0;
+        while i < workers {
+            let w: WaitGroup = wg.clone();
+            let c: AtomicU64 = ctr.clone();
+            spawn {
+                defer { w.done(); }
+                sync::yield_now();
+                let _ = c.add(10);
+            }
+            i += 1;
+        }
+    }
+    wg.wait();
+    return ctr.load();
+}
+
+pub fn sum_to(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 1;
+    while i <= n {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+pub fn main() -> u64 {
+    let port: String = cli::flag_or("port", "3000");
+    let host: String = cli::flag_or("host", "127.0.0.1");
+    let verbose: bool = cli::has_flag("verbose");
+    let total: u64 = parallel_count(4);
+    println(host);
+    println(port);
+    if verbose {
+        println("verbose=true");
+    } else {
+        println("verbose=false");
+    }
+    return total;
+}
+
+test "waitgroup and atomic operations" {
+    assert(sync::available_parallelism() >= 1);
+    assert_eq(parallel_count(4), 40);
+    let a: AtomicU64 = AtomicU64::new(10);
+    assert_eq(a.add(5), 15);
+    assert_eq(a.sub(3), 12);
+    assert(a.cas(12, 99));
+    assert(!a.cas(12, 77));
+    assert_eq(a.load(), 99);
+    a.store(7);
+    assert_eq(a.load(), 7);
+}
+
+bench "atomic increment" {
+    let a: AtomicU64 = AtomicU64::new(0);
+    let mut i: u64 = 0;
+    while i < 100 {
+        let _ = a.add(1);
+        i += 1;
+    }
+    assert_eq(a.load(), 100);
+}
+
+bench "sum loop 200" {
+    let s: u64 = sum_to(200);
+    assert_eq(s, 20100);
+}

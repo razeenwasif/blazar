@@ -1,0 +1,20 @@
+mod math;
+pub mod util;
+
+use math::{add, Pair};
+use util::reexported_score;
+use dep_pkg::{Weight, scale};
+
+impl<A: Weight, B: Weight> Weight for Pair<A, B> {
+    fn weight(&self) -> u64 {
+        return self.first.weight() + self.second.weight();
+    }
+}
+
+pub fn run_project_demo() -> (u64, u64, u64) {
+    let s = add(10, 20);
+    let p = Pair { first: 4, second: 6 };
+    let w = scale(p, 3);
+    let r = reexported_score(7);
+    return (s, w, r);
+}

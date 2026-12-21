@@ -1,0 +1,13 @@
+// FROZEN v0.1 COMPATIBILITY FIXTURE — DO NOT MODIFY
+use std::{json, crypto, path};
+
+pub fn main() {
+    let doc = "{\"app\":{\"name\":\"blazar\",\"ver\":1}}";
+    assert(json::is_valid(doc));
+    let name = json::get_string(doc, "app.name").unwrap_or(String::new());
+    let joined = path::join("usr", "bin");
+    assert_eq(path::basename(joined), String::from("bin"));
+    let digest = crypto::sha256_hex(name);
+    assert(crypto::constant_time_eq(digest, crypto::sha256_hex("blazar")));
+    println(json::get_i64(doc, "app.ver").unwrap_or(0));
+}

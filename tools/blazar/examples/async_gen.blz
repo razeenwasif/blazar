@@ -1,0 +1,55 @@
+extern fn host_close(slot: u64);
+extern fn host_cancel(slot: u64);
+extern async fn host_yield(ticks: u64) -> u64;
+
+linear struct FdHandle {
+    slot: u64,
+}
+impl FdHandle {
+    pub fn open(slot: u64) -> Self {
+        Self { slot }
+    }
+    pub consume fn close(self) {
+        host_close(self.slot);
+    }
+}
+
+impl LinearCancel for FdHandle {
+    consume fn cancel(self) {
+        host_cancel(self.slot);
+    }
+}
+
+pub async fn worker(h: FdHandle, ticks: u64) -> u64 {
+    let waited = host_yield(ticks).await;
+    h.close();
+    return waited + 10;
+}
+
+pub async fn local_armed(slot: u64, ticks: u64) -> u64 {
+    let h = FdHandle::open(slot) on cancel {
+        h.close();
+    };
+    let waited = host_yield(ticks).await;
+    h.close();
+    return waited;
+}
+
+pub async fn explicit_cancel_child(slot: u64) -> u64 {
+    let h = FdHandle::open(slot);
+    let fut = worker(h, 5);
+    cancel(fut);
+    return 99;
+}
+
+pub async fn run_join(s1: u64, s2: u64) -> (u64, u64) {
+    let f1 = worker(FdHandle::open(s1), 1);
+    let f2 = worker(FdHandle::open(s2), 2);
+    return join(f1, f2);
+}
+
+pub async fn run_race(fast_slot: u64, slow_slot: u64) -> u64 {
+    let fast = worker(FdHandle::open(fast_slot), 1);
+    let slow = worker(FdHandle::open(slow_slot), 4);
+    return race(fast, slow);
+}

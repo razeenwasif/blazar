@@ -1,0 +1,76 @@
+{
+  "name": "blazar-lang",
+  "displayName": "Blazar Language Support",
+  "description": "Syntax highlighting, formatting (`blazar fmt`), and Language Server Protocol (`blazar lsp`) for Blazar (.blz) files.",
+  "version": "0.1.0",
+  "publisher": "baryon",
+  "icon": "icons/blazar-logo.svg",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:blazar"
+  ],
+  "main": "./src/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "restrictedConfigurations": [
+        "blazar.serverPath"
+      ]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "blazar",
+        "aliases": [
+          "Blazar",
+          "blazar",
+          "blz"
+        ],
+        "extensions": [
+          ".blz"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/blazar-logo.svg",
+          "dark": "./icons/blazar-logo.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "blazar",
+        "scopeName": "source.blazar",
+        "path": "./syntaxes/blazar.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "blazar.restartServer",
+        "title": "Blazar: Restart Language Server"
+      },
+      {
+        "command": "blazar.formatDocument",
+        "title": "Blazar: Format Document"
+      }
+    ],
+    "configuration": {
+      "title": "Blazar",
+      "properties": {
+        "blazar.serverPath": {
+          "type": "string",
+          "scope": "machine-overridable",
+          "default": "blazar",
+          "description": "Path to the `blazar` CLI binary (invoked with `lsp` and `fmt --stdin`)."
+        }
+      }
+    }
+  }
+}

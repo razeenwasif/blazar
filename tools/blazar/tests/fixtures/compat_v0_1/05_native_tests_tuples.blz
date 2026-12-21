@@ -1,0 +1,15 @@
+// FROZEN v0.1 COMPATIBILITY FIXTURE — DO NOT MODIFY
+fn pair(x: u64) -> (u64, u64) {
+    return (x, x * 3);
+}
+
+pub fn main() {
+    let p = pair(14);
+    println(p.1);
+}
+
+test "frozen v0.1 tuple indexing" {
+    let p = pair(7);
+    assert_eq(p.0, 7);
+    assert_eq(p.1, 21);
+}

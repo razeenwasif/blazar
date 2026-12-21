@@ -1,0 +1,5 @@
+use crate::math::add;
+
+pub fn compute(x: u64) -> u64 {
+    return add(x, x) + 1;
+}

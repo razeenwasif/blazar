@@ -1,0 +1,25 @@
+comptime fn check_ipc_serializable<T>() {
+    for f in @fields(T) {
+        if !@has_trait(f.type, Serializable) {
+            @compile_error("IPC field not Serializable: " + f.name);
+        }
+    }
+}
+
+trait DeltaSink {
+    fn on_delta(&mut self, chunk: &str);
+    fn on_done(&mut self);
+}
+
+pub fn collect_deltas(chunks: &[&str]) -> (String, bool) {
+    comptime { check_ipc_serializable<StreamTurnRequest>(); }
+    let mut out = String::new();
+    let mut done = false;
+    let mut sink = impl DeltaSink {
+        fn on_delta(&mut self, chunk: &str) { out.push_str(chunk); }
+        fn on_done(&mut self) { done = true; }
+    };
+    for &c in chunks { sink.on_delta(c); }
+    sink.on_done();
+    (out, done)
+}

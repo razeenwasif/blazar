@@ -1,0 +1,10 @@
+// FROZEN v0.1 COMPATIBILITY FIXTURE — DO NOT MODIFY
+// Verifies contextual keywords remain legal variable identifiers forever.
+pub fn main() {
+    let defer: u64 = 10;
+    let scope: u64 = 20;
+    let spawn: u64 = 5;
+    let select: u64 = 7;
+    let test: u64 = 0;
+    println(defer + scope + spawn + select + test);
+}

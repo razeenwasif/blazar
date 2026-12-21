@@ -1,0 +1,8 @@
+lines stream {
+    split_lf(65536);
+    decode_strict;
+    trim;
+    strip_prefix("data:");
+    trim;
+    nonempty;
+}

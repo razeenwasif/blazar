@@ -1,0 +1,5 @@
+snapshot fields Config {
+    model: String,
+    backup: String,
+    muted: bool,
+}

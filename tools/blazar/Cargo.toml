@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "blazar"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dev-dependencies]
+ghost-cell = { version = "=0.2.6", default-features = false }

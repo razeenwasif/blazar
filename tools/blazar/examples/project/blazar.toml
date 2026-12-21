@@ -1,0 +1,7 @@
+[package]
+name = "demo_app"
+version = "0.1.0"
+entry = "main.blz"
+
+[dependencies]
+dep_pkg = { path = "../dep_pkg", version = "0.2.0" }

@@ -1,0 +1,25 @@
+linear trait LinearCancel {
+    consume fn cancel(self);
+}
+
+impl LinearCancel for StreamGuard {
+    consume fn cancel(self) {
+        abort_turn_nonblocking(self.turn_id);
+    }
+}
+
+pub async fn poll_turn(guard: StreamGuard, req: StreamTurnRequest, paused: bool, defer: bool) -> Result<String, StreamError> {
+    loop {
+        yield_once().await;
+        if paused { continue; }
+        break;
+    }
+    let text = read_sse(req).await? on err(e) {
+        if defer { yield_once().await; }
+        guard.fail(&e);
+        return Err(e);
+    };
+    if defer { yield_once().await; }
+    guard.finish(&text);
+    Ok(text)
+}

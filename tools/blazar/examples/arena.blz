@@ -1,0 +1,25 @@
+pub fn session_lifecycle() -> Result<bool, AllocError> {
+    with arena sessions: Session {
+        let h: Handle<Session, sessions> = sessions.insert(Session::new("s1"))?;
+        let k: Key<Session> = sessions.to_key(h);
+        let _ = sessions.remove(h);
+        Ok(sessions.get(h).is_none() && sessions.get_by_key(k).is_none())
+    }
+}
+
+pub fn step_pair(
+    nodes: &mut Arena<Node>,
+    h1: Key<Node>,
+    h2: Key<Node>,
+    deltas: &[f32],
+) -> Result<(), TetherError> {
+    tether mut (a, b) = nodes[h1, h2] else {
+        return Err(TetherError::InvalidPair);
+    } {
+        for &d in deltas {
+            a.x += d;
+            b.x -= d;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,108 @@
+// Blazar × Go Phase 1 showcase:
+// Sync-first structured concurrency (`Chan<T>`, `scope`/`spawn`, `select`),
+// LIFO `defer`, and native `test` blocks — 100% safe Rust 2024 & fast interpreter parity.
+
+pub fn fan_in_sum() -> u64 {
+    let ch: Chan<u64> = Chan::new(4);
+    scope {
+        spawn {
+            ch.send(10);
+            ch.send(20);
+        }
+        spawn {
+            ch.send(30);
+            ch.send(40);
+        }
+    }
+    ch.close();
+    let mut total: u64 = 0;
+    let mut done: bool = false;
+    while !done {
+        match ch.recv() {
+            Some(v) => {
+                total += v;
+            }
+            None => {
+                done = true;
+            }
+        }
+    }
+    return total;
+}
+
+pub fn defer_lifo_trace() -> Vec<u64> {
+    let ch: Chan<u64> = Chan::new(4);
+    {
+        defer {
+            ch.send(1);
+        }
+        defer {
+            ch.send(2);
+        }
+        ch.send(0);
+    }
+    ch.close();
+    let mut out: Vec<u64> = Vec::new();
+    let mut done: bool = false;
+    while !done {
+        match ch.recv() {
+            Some(v) => { out.push(v); }
+            None => { done = true; }
+        }
+    }
+    return out;
+}
+
+pub fn main() {
+    let sum = fan_in_sum();
+    assert_eq(sum, 100);
+    println(sum);
+}
+
+test "fan-in workers sum to 100" {
+    assert_eq(fan_in_sum(), 100);
+}
+
+test "defer executes strictly LIFO" {
+    let trace = defer_lifo_trace();
+    assert_eq(trace.len(), 3);
+    assert_eq(trace.get(0), Some(0));
+    assert_eq(trace.get(1), Some(2));
+    assert_eq(trace.get(2), Some(1));
+}
+
+test "select handles ready channel, default, and timeout" {
+    let fast: Chan<u64> = Chan::new(2);
+    let slow: Chan<u64> = Chan::new(2);
+    let mut hit_default: bool = false;
+    select {
+        recv(fast) as _v => {}
+        default => { hit_default = true; }
+    }
+    assert(hit_default);
+
+    let mut hit_timeout: bool = false;
+    select {
+        recv(slow) as _v => {}
+        timeout(10) => { hit_timeout = true; }
+    }
+    assert(hit_timeout);
+
+    scope {
+        spawn {
+            fast.send(77);
+        }
+        let mut got: u64 = 0;
+        select {
+            recv(fast) as msg => {
+                match msg {
+                    Some(v) => { got = v; }
+                    None => {}
+                }
+            }
+            recv(slow) as _msg => {}
+            timeout(500) => {}
+        }
+        assert_eq(got, 77);
+    }
+}

@@ -1,0 +1,19 @@
+// FROZEN v0.1 COMPATIBILITY FIXTURE — DO NOT MODIFY
+pub fn main() {
+    let ch: Chan<u64> = Chan::new(4);
+    scope {
+        spawn { ch.send(20); }
+        spawn { ch.send(22); }
+    }
+    ch.close();
+    let a = ch.recv().unwrap_or(0);
+    let b = ch.recv().unwrap_or(0);
+    let mut hit_default: bool = false;
+    let empty: Chan<u64> = Chan::new(1);
+    select {
+        recv(empty) as _v => {}
+        default => { hit_default = true; }
+    }
+    assert(hit_default);
+    println(a + b);
+}

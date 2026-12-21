@@ -1,0 +1,113 @@
+// Phase 3e: Standard collections and application types
+// Vec<T>, deterministic Map<K, V>, Option<T>, Result<T, E>, and Bytes.
+
+pub struct Boxed<T> {
+    pub value: T,
+}
+
+pub fn push_twice<T>(mut v: Vec<T>, a: T, b: T) -> Vec<T> {
+    v.push(a);
+    v.push(b);
+    v
+}
+
+pub fn vec_preallocated(n: u64) -> u64 {
+    let mut v: Vec<u64> = Vec::with_capacity(n);
+    for i in 0..n {
+        v.push(i * 2);
+    }
+    let first: u64 = v.get(0).unwrap_or(999);
+    let last: u64 = v.pop().unwrap_or(999);
+    v.len() + first + last
+}
+
+pub fn vec_growing(n: u64) -> u64 {
+    let mut v: Vec<u64> = Vec::new();
+    for i in 0..n {
+        v.push(i);
+    }
+    let sum_edge: u64 = v.get(0).unwrap_or(0) + v.get(n - 1).unwrap_or(0);
+    v.clear();
+    if v.is_empty() {
+        sum_edge
+    } else {
+        0
+    }
+}
+
+pub fn map_roundtrip() -> u64 {
+    let mut m: Map<u64, u64> = Map::new();
+    m.insert(10, 100);
+    m.insert(20, 200);
+    m.insert(30, 300);
+    let hit: u64 = m.get(20).unwrap_or(0);
+    let miss: u64 = m.get(99).unwrap_or(7);
+    let had_10: bool = m.contains_key(10);
+    let removed: u64 = m.remove(10).unwrap_or(0);
+    let has_10_after: bool = m.contains_key(10);
+    let mut bonus: u64 = 0;
+    if had_10 {
+        bonus += 1;
+    }
+    if !has_10_after {
+        bonus += 2;
+    }
+    hit + miss + removed + m.len() + bonus
+}
+
+pub fn option_and_result(flag: bool) -> u64 {
+    let opt: Option<u64> = if flag { Some(42) } else { None };
+    let res: Result<u64, u64> = if flag { Ok(100) } else { Err(5) };
+    let mut score: u64 = opt.unwrap_or(10) + res.unwrap_or(20);
+    if opt.is_some() {
+        score += 1;
+    }
+    if opt.is_none() {
+        score += 2;
+    }
+    if res.is_ok() {
+        score += 4;
+    }
+    if res.is_err() {
+        score += 8;
+    }
+    score
+}
+
+pub fn bytes_preallocated(n: u64) -> u64 {
+    let mut b: Bytes = Bytes::with_capacity(n);
+    for i in 0..n {
+        b.push_byte(i);
+    }
+    let b0: u64 = b.get_byte(0).unwrap_or(999);
+    let b_last: u64 = b.get_byte(n - 1).unwrap_or(999);
+    b.len() + b0 + b_last
+}
+
+pub fn bytes_extend_demo() -> u64 {
+    let mut b: Bytes = Bytes::new();
+    b.reserve(16);
+    b.extend_str("blazar");
+    let first: u64 = b.get_byte(0).unwrap_or(0);
+    let missing: u64 = b.get_byte(99).unwrap_or(7);
+    b.len() + first + missing
+}
+
+pub fn generic_vec_of_structs() -> u64 {
+    let v: Vec<Boxed<u64>> = Vec::with_capacity(2);
+    let mut v2: Vec<Boxed<u64>> = push_twice(v, Boxed { value: 11 }, Boxed { value: 29 });
+    let last: Boxed<u64> = v2.pop().unwrap_or(Boxed { value: 0 });
+    let first: Boxed<u64> = v2.get(0).unwrap_or(Boxed { value: 0 });
+    first.value + last.value + v2.len()
+}
+
+pub fn demo_collections() -> u64 {
+    vec_preallocated(8)
+        + vec_growing(8)
+        + map_roundtrip()
+        + option_and_result(true)
+        + option_and_result(false)
+        + bytes_preallocated(16)
+        + bytes_extend_demo()
+        + generic_vec_of_structs()
+}

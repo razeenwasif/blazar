@@ -1,0 +1,178 @@
+// Blazar × Go Phase 2 showcase: Batteries-included zero-dependency `std::*`.
+// Runs identically in both `--fast` interpreter and compiled safe Rust 2024.
+
+use std::{json, fs, path, time, env, crypto, log, net, http};
+
+pub fn main() {
+    let digest = crypto::sha256_hex("abc");
+    assert_eq(
+        digest,
+        String::from("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    );
+    println(digest);
+}
+
+test "std::json parse, minify, lookup, and array access" {
+    let doc = "{ \"service\": { \"name\": \"blazar\", \"port\": 8080, \"tls\": true } }";
+    assert(json::is_valid(doc));
+    assert(!json::is_valid("{bad json"));
+    assert_eq(json::get_string(doc, "service.name"), Some(String::from("blazar")));
+    assert_eq(json::get_i64(doc, "service.port"), Some(8080));
+    assert_eq(json::get_bool(doc, "service.tls"), Some(true));
+    assert_eq(json::get_string(doc, "service.missing"), None::<String>);
+
+    match json::minify(" [ \"a\" , \"b\" ] ") {
+        Ok(m) => {
+            assert_eq(m, String::from("[\"a\",\"b\"]"));
+            assert_eq(json::array_len(m), Some(2));
+            assert_eq(std::json::array_get_string(m, 1), Some(String::from("b")));
+        }
+        Err(_) => { assert(false); }
+    }
+    assert_eq(json::encode_string("hi \"go\""), String::from("\"hi \\\"go\\\"\""));
+}
+
+test "std::crypto SHA-256, HMAC-SHA256, constant_time_eq, and hex" {
+    // NIST FIPS 180-4 test vector for "abc"
+    let h = crypto::sha256_hex("abc");
+    assert_eq(h, String::from("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert(crypto::constant_time_eq(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert(!crypto::constant_time_eq("abc", "abd"));
+
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let mac = crypto::hmac_sha256_hex("Jefe", "what do ya want for nothing?");
+    assert_eq(mac, String::from("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+
+    let mut raw = Bytes::new();
+    raw.extend_str("abc");
+    assert_eq(crypto::sha256_bytes_hex(raw), h);
+
+    match crypto::hex_decode("626c7a") {
+        Ok(bs) => {
+            assert_eq(crypto::hex_encode(bs), String::from("626c7a"));
+        }
+        Err(_) => { assert(false); }
+    }
+}
+
+test "std::fs, std::path, std::env, std::time, and std::log" {
+    let base = env::temp_dir();
+    let dir = path::join(base, "blazar_std_phase2_example_dir");
+    defer {
+        let _ = fs::remove_dir_all(dir);
+    }
+    assert(fs::mkdir_all(dir).is_ok());
+    assert(fs::is_dir(dir));
+
+    let file = path::join(dir, "hello.txt");
+    assert_eq(path::basename(file), String::from("hello.txt"));
+    assert_eq(path::ext(file), String::from("txt"));
+    assert(path::is_abs(file));
+
+    assert(fs::write_string(file, "hello ").is_ok());
+    assert(fs::append_string(file, "world").is_ok());
+    assert(fs::is_file(file));
+    assert_eq(fs::read_to_string(file), Ok(String::from("hello world")));
+
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            assert_eq(entries.len(), 1);
+            assert_eq(entries.get(0), Some(String::from("hello.txt")));
+        }
+        Err(_) => { assert(false); }
+    }
+
+    let t0 = time::monotonic_ms();
+    time::sleep_ms(5);
+    let t1 = time::monotonic_ms();
+    assert(t1 >= t0);
+    assert(time::now_unix_ms() > 1700000000000);
+    assert(!env::os().is_empty());
+    assert(!env::arch().is_empty());
+    assert_eq(env::get_or("BLAZAR_DEFINITELY_UNSET_VAR_XYZ", "fallback"), String::from("fallback"));
+    log::kv("INFO", "std smoke ok", "os", env::os());
+}
+
+test "std::http loopback serve_once + post_json inside structured scope" {
+    let port_res = net::bind_free_port();
+    assert(port_res.is_ok());
+    let mut addr = String::from("127.0.0.1:");
+    let mut url = String::from("http://127.0.0.1:");
+    match port_res {
+        Ok(p) => {
+            // Convert port u64 cleanly using json::minify? Even simpler: use a known free ephemeral port string?
+            // Wait: let's build port decimal digits right in Blazar!
+            let p_str = u64_to_string(p);
+            addr.push_str(p_str);
+            url.push_str(p_str);
+            url.push_str("/api/ping");
+        }
+        Err(_) => { assert(false); }
+    }
+    let srv_res: Chan<String> = Chan::new(1);
+    scope {
+        spawn {
+            match http::serve_once(addr, 200, "application/json", "{\"ok\":true,\"from\":\"blazar\"}") {
+                Ok(req) => {
+                    let mut tag = String::new();
+                    tag.push_str(req.0);
+                    tag.push_str(" ");
+                    tag.push_str(req.1);
+                    tag.push_str(" ");
+                    tag.push_str(req.2);
+                    srv_res.send(tag);
+                }
+                Err(e) => { srv_res.send(e); }
+            }
+        }
+        // Brief pause so listener binds cleanly
+        time::sleep_ms(15);
+        match http::post_json(url, "{\"ping\":42}") {
+            Ok(resp) => {
+                assert_eq(resp.0, 200);
+                assert_eq(json::get_bool(resp.1, "ok"), Some(true));
+                assert_eq(json::get_string(resp.1, "from"), Some(String::from("blazar")));
+            }
+            Err(_) => { assert(false); }
+        }
+    }
+    srv_res.close();
+    assert_eq(srv_res.recv(), Some(String::from("POST /api/ping {\"ping\":42}")));
+}
+
+fn u64_to_string(n: u64) -> String {
+    if n == 0 { return String::from("0"); }
+    let mut cur: u64 = n;
+    let mut digits: Vec<u64> = Vec::new();
+    while cur > 0 {
+        let q: u64 = div10(cur);
+        let r: u64 = cur - q * 10;
+        digits.push(r);
+        cur = q;
+    }
+    let mut out = String::new();
+    while !digits.is_empty() {
+        match digits.pop() {
+            Some(0) => { out.push_str("0"); }
+            Some(1) => { out.push_str("1"); }
+            Some(2) => { out.push_str("2"); }
+            Some(3) => { out.push_str("3"); }
+            Some(4) => { out.push_str("4"); }
+            Some(5) => { out.push_str("5"); }
+            Some(6) => { out.push_str("6"); }
+            Some(7) => { out.push_str("7"); }
+            Some(8) => { out.push_str("8"); }
+            _ => { out.push_str("9"); }
+        }
+    }
+    return out;
+}
+
+fn div10(mut n: u64) -> u64 {
+    let mut q: u64 = 0;
+    while n >= 10000 { n -= 10000; q += 1000; }
+    while n >= 1000 { n -= 1000; q += 100; }
+    while n >= 100 { n -= 100; q += 10; }
+    while n >= 10 { n -= 10; q += 1; }
+    return q;
+}

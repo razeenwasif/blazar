@@ -1,0 +1,71 @@
+// Phase 3f: Compiler-driven optimization corpus
+// Exercises loop capacity hoisting, constant folding, dead branch/loop pruning,
+// adjacent Bytes::extend_str fusion, and dead pure-binding elimination.
+
+pub fn vec_loop_unannotated(n: u64) -> u64 {
+    let mut v: Vec<u64> = Vec::new();
+    for i in 0..n {
+        v.push(i * 3 + 1);
+    }
+    let first: u64 = v.get(0).unwrap_or(0);
+    let last: u64 = v.pop().unwrap_or(0);
+    v.len() + first + last
+}
+
+pub fn vec_loop_strided(start: u64, end: u64) -> u64 {
+    let mut v: Vec<u64> = Vec::new();
+    for i in start..end {
+        v.push(i);
+        v.push(i + 10);
+    }
+    v.len() + v.get(0).unwrap_or(0)
+}
+
+pub fn bytes_loop_and_fuse() -> u64 {
+    let mut b: Bytes = Bytes::new();
+    b.extend_str("alpha-");
+    b.extend_str("beta-");
+    b.extend_str("gamma-");
+    b.extend_str("delta");
+    let first: u64 = b.get_byte(0).unwrap_or(0);
+    let last: u64 = b.get_byte(b.len() - 1).unwrap_or(0);
+    b.len() + first + last
+}
+
+pub fn const_and_dead_branches(x: u64) -> u64 {
+    let folded: u64 = (2 + 3) * 4 + (x + 0) * 1;
+    let mut acc: u64 = folded;
+    if 10 > 2 {
+        acc += 7;
+    } else {
+        acc += 9999;
+    }
+    if !true {
+        acc += 8888;
+    }
+    for i in 5..5 {
+        acc += i;
+    }
+    acc
+}
+
+pub fn dead_scratch_work(x: u64) -> u64 {
+    let mut unused_vec: Vec<u64> = Vec::new();
+    unused_vec.push(1);
+    unused_vec.push(2);
+    unused_vec.push(3);
+    let mut unused_map: Map<u64, u64> = Map::new();
+    unused_map.insert(10, 20);
+    let mut unused_bytes: Bytes = Bytes::new();
+    unused_bytes.extend_str("discarded-payload");
+    x + 42
+}
+
+pub fn capacity_observed_not_hoisted(n: u64) -> u64 {
+    let mut v: Vec<u64> = Vec::new();
+    let initial_cap: u64 = v.capacity();
+    for i in 0..n {
+        v.push(i);
+    }
+    initial_cap + v.len()
+}

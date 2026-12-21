@@ -1,0 +1,262 @@
+name: Release Blazar
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (e.g. 0.1.0; must match tools/blazar/Cargo.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.slug }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: blazar
+            test_mode: full
+          - slug: darwin-x64
+            os: macos-15
+            rust_target: x86_64-apple-darwin
+            ext: tar.gz
+            bin: blazar
+            test_mode: none
+          - slug: linux-x64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-musl
+            ext: tar.gz
+            bin: blazar
+            test_mode: full
+          - slug: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            ext: tar.gz
+            bin: blazar
+            test_mode: full
+          - slug: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            ext: zip
+            bin: blazar.exe
+            test_mode: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VER="${RAW#blazar-v}"
+          VER="${VER#v}"
+          TAG="v${VER}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' tools/blazar/Cargo.toml | head -n 1)"
+          if [ "$VER" != "$CARGO_VER" ]; then
+            echo "error: release version ($VER) does not match tools/blazar/Cargo.toml ($CARGO_VER)" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Run tests (Unix native hosts)
+        if: matrix.test_mode == 'full'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/blazar
+          cargo test --locked
+          cd runtime
+          cargo test --locked
+
+      - name: Run tests (Windows host)
+        if: matrix.test_mode == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/blazar
+          cargo test --locked --lib --test go_phase5 --test compat_golden
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -euo pipefail
+          cd tools/blazar
+          cargo build --release --locked --target "${{ matrix.rust_target }}"
+
+      - name: Smoke test native release binary
+        if: matrix.test_mode != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="tools/blazar/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}"
+          "$BIN" version
+          "$BIN" version --json
+          "$BIN" run --fast tools/blazar/examples/go_concurrency.blz
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          STEM="blazar-${VER}-${{ matrix.slug }}"
+          STAGE="dist-out/${STEM}"
+          mkdir -p "$STAGE"
+          cp "tools/blazar/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" "${STAGE}/${{ matrix.bin }}"
+          cp LICENSE "${STAGE}/LICENSE"
+          cp README.md "${STAGE}/README.md"
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            chmod 0755 "${STAGE}/${{ matrix.bin }}"
+            tar -czf "dist-out/${STEM}.tar.gz" -C dist-out "${STEM}"
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path 'dist-out/${STEM}' -DestinationPath 'dist-out/${STEM}.zip' -Force"
+          fi
+          ls -lh "dist-out/${STEM}.${{ matrix.ext }}"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blazar-${{ matrix.slug }}
+          path: dist-out/blazar-*-${{ matrix.slug }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release & Homebrew Formula
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VER="${RAW#blazar-v}"
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all 5 release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 5 targets and generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          cd release-assets
+          for f in \
+            "blazar-${VER}-darwin-arm64.tar.gz" \
+            "blazar-${VER}-darwin-x64.tar.gz" \
+            "blazar-${VER}-linux-x64.tar.gz" \
+            "blazar-${VER}-linux-arm64.tar.gz" \
+            "blazar-${VER}-windows-x64.zip"; do
+            test -f "$f" || { echo "missing expected archive: $f" >&2; exit 1; }
+          done
+          LC_ALL=C sha256sum blazar-"${VER}"-* | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Update Homebrew Formula/blazar.rb
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 packaging/generate_formula.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --checksums release-assets/SHA256SUMS \
+            --out Formula/blazar.rb
+          cat Formula/blazar.rb
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.ver.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          {
+            echo "## Blazar ${TAG}"
+            echo ""
+            echo "Cross-platform standalone toolchain binaries (zero-unsafe Rust 2024 codegen, \`--fast\` interpreter, \`std::*\`, \`blazar test\`, \`blazar bench\`, \`blazar vet\`, \`blazar fix\`, \`blazar doc\`, \`blazar mod tidy\`, \`blazar lsp\`, and \`blazar upgrade\`)."
+            echo ""
+            echo "### Quick Install"
+            echo '```sh'
+            echo "# macOS & Linux"
+            echo "curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh"
+            echo ""
+            echo "# Homebrew"
+            echo "brew tap ${REPO} https://github.com/${REPO}"
+            echo "brew install ${REPO}/blazar"
+            echo ""
+            echo "# Windows (PowerShell)"
+            echo "irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex"
+            echo '```'
+            echo ""
+            echo "### Checksums (\`SHA256SUMS\`)"
+            echo '```'
+            cat release-assets/SHA256SUMS
+            echo '```'
+          } > release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* install.sh install.ps1 --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* install.sh install.ps1 \
+              --title "Blazar ${TAG}" \
+              --notes-file release-notes.md
+          fi
+
+      - name: Commit updated Formula/blazar.rb to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/blazar.rb; then
+            echo "Formula/blazar.rb unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/blazar.rb
+          git commit -m "chore(homebrew): update Formula/blazar.rb for ${{ steps.ver.outputs.tag }}"
+          git push origin HEAD:main

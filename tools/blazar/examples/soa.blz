@@ -1,0 +1,16 @@
+struct RowLayout {
+    y: f32,
+    height: f32,
+    unread: bool,
+}
+
+pub fn compact_rows(rows: &mut SoA<RowLayout>, offset: f32) -> Result<(), AllocError> {
+    rows.push(RowLayout { y: 0.0, height: 28.0, unread: false })?;
+    let (ys, heights) = rows.cols_mut::<y, height>();
+    let mut cursor = offset;
+    for i in 0..ys.len() {
+        ys[i] = cursor;
+        cursor += heights[i];
+    }
+    Ok(())
+}

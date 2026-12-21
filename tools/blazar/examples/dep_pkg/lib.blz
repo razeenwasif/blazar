@@ -1,0 +1,13 @@
+pub trait Weight {
+    fn weight(&self) -> u64;
+}
+
+impl Weight for u64 {
+    fn weight(&self) -> u64 {
+        return self;
+    }
+}
+
+pub fn scale<T: Weight>(x: T, factor: u64) -> u64 {
+    return x.weight() * factor;
+}

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <radialGradient id="blz-bg" cx="50%" cy="50%" r="54%">
+      <stop offset="0%" stop-color="#2b1749"/>
+      <stop offset="60%" stop-color="#140c24"/>
+      <stop offset="100%" stop-color="#090612"/>
+    </radialGradient>
+    <radialGradient id="blz-glow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#fde68a" stop-opacity=".85"/>
+      <stop offset="35%" stop-color="#c084fc" stop-opacity=".42"/>
+      <stop offset="100%" stop-color="#c084fc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="blz-disk" x1="12%" y1="78%" x2="88%" y2="22%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="50%" stop-color="#e879f9"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="blz-jet-top" x1="50%" y1="50%" x2="26%" y2="8%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="45%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="blz-jet-bot" x1="50%" y1="50%" x2="74%" y2="92%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="45%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#blz-bg)" stroke="#c084fc" stroke-opacity=".28" stroke-width="2"/>
+  <circle cx="64" cy="64" r="46" fill="url(#blz-glow)"/>
+  <ellipse cx="64" cy="64" rx="48" ry="17" transform="rotate(-32 64 64)" fill="url(#blz-disk)" fill-opacity=".16" stroke="url(#blz-disk)" stroke-width="5"/>
+  <ellipse cx="64" cy="64" rx="33" ry="11" transform="rotate(-32 64 64)" stroke="#fde68a" stroke-opacity=".45" stroke-width="2"/>
+  <path d="M64 64 26 11l19 6L64 64Z" fill="url(#blz-jet-top)" fill-opacity=".75"/>
+  <path d="M64 64 102 117l-19-6L64 64Z" fill="url(#blz-jet-bot)" fill-opacity=".75"/>
+  <path d="M34 16 94 112" stroke="#fde68a" stroke-width="4.5" stroke-linecap="round" stroke-opacity=".9"/>
+  <circle cx="64" cy="64" r="14" fill="#c084fc" fill-opacity=".55" stroke="#e9d5ff" stroke-width="2.5"/>
+  <circle cx="64" cy="64" r="7.5" fill="#fef3c7"/>
+</svg>

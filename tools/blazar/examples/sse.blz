@@ -1,0 +1,8 @@
+lines feed {
+    decode_lossy;
+    split_lf;
+    trim;
+    strip_prefix("data:");
+    trim;
+    nonempty;
+}

@@ -1,0 +1,16 @@
+linear struct StreamGuard { turn_id: u64 }
+impl StreamGuard {
+    pub fn begin(turn_id: u64) -> Self { Self { turn_id } }
+    pub consume fn finish(self, _text: &str) {}
+    pub consume fn fail(self, _err: &StreamError) {}
+}
+
+pub fn run_sync_turn(turn_id: u64) -> Result<String, StreamError> {
+    let guard = StreamGuard::begin(turn_id);
+    let text = fetch_response()? on err(e) {
+        guard.fail(&e);
+        return Err(e);
+    };
+    guard.finish(&text);
+    Ok(text)
+}

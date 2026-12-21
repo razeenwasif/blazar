@@ -1,0 +1,4 @@
+[package]
+name = "dep_pkg"
+version = "0.2.0"
+entry = "lib.blz"

@@ -1,0 +1,34 @@
+// FROZEN v0.1 COMPATIBILITY FIXTURE — DO NOT MODIFY
+trait Score {
+    fn score(&self) -> u64;
+}
+
+pub struct Boxed<T> {
+    pub val: T,
+}
+
+pub enum Outcome {
+    Hit(u64),
+    Miss,
+}
+
+impl Score for Boxed<u64> {
+    fn score(&self) -> u64 {
+        return self.val * 2;
+    }
+}
+
+fn eval_outcome(o: Outcome) -> u64 {
+    match o {
+        Outcome::Hit(n) => n + 10,
+        Outcome::Miss => 0,
+    }
+}
+
+pub fn main() {
+    let b = Boxed::<u64> { val: 16 };
+    let mut m: Map<u64, u64> = Map::new();
+    m.insert(1, b.score());
+    let got = m.get(1).unwrap_or(0);
+    println(eval_outcome(Outcome::Hit(got)));
+}

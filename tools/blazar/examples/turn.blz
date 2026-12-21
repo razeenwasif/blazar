@@ -1,0 +1,14 @@
+struct RouterState {
+    region preferences { settings: BridgeSettings }
+    region session     { active_session_id: SessionId }
+    region streaming   { active_cancel: Option<CancellationToken>, active_cancel_gen: u64 }
+}
+
+pub fn begin_turn(router: view RouterState, tok: CancellationToken)
+    uses read(router.preferences), read(router.session), write(router.streaming)
+{
+    let _model = &router.preferences.settings.default_model;
+    let _sid = &router.session.active_session_id;
+    router.streaming.active_cancel = Some(tok);
+    router.streaming.active_cancel_gen += 1;
+}
