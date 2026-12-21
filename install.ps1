@@ -64,7 +64,7 @@ try {
 
     $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected) {
-        throw "SHA-256 checksum mismatch for $Archive: expected $Expected, got $Actual"
+        throw "SHA-256 checksum mismatch for ${Archive}: expected $Expected, got $Actual"
     }
     Write-Host "blazar-install: verified SHA-256 ($Actual)"
 
