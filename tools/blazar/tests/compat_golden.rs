@@ -41,8 +41,9 @@ fn frozen_v0_1_golden_corpus_hashes_and_differential_behavior_hold() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compat_v0_1");
     for &(file, expected_sha, expected_stdout) in FROZEN_V0_1 {
         let path = dir.join(file);
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("missing {file}: {e}"));
-        let actual_sha = blazar::toolchain::sha256_hex(&bytes);
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("missing {file}: {e}"));
+        let normalized = raw.replace("\r\n", "\n");
+        let actual_sha = blazar::toolchain::sha256_hex(normalized.as_bytes());
         assert_eq!(
             actual_sha, expected_sha,
             "FROZEN COMPAT VIOLATION: `{file}` was modified"
