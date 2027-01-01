@@ -199,6 +199,15 @@ pub(crate) enum BinOp {
     Add,
     Sub,
     Mul,
+    /// Truncating integer division; a zero divisor or `MIN / -1` panics.
+    Div,
+    /// Integer remainder with the sign of the dividend; panics like `Div`.
+    Rem,
+    BitXor,
+    /// Shifts keep Rust's rule: arithmetic `>>` on signed types, and the amount must be below the
+    /// width or the operation overflows like `+`.
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,

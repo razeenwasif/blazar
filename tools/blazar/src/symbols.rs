@@ -785,6 +785,9 @@ fn parse_struct_header(code: &str) -> Option<(bool, SymbolKind, &'static str, &s
     if let Some(r) = rest.strip_prefix("snapshot ") {
         return Some((public, SymbolKind::Struct, "snapshot ", r.trim_start()));
     }
+    if let Some(r) = rest.strip_prefix("type ") {
+        return Some((public, SymbolKind::Struct, "type ", r.trim_start()));
+    }
     None
 }
 
@@ -852,6 +855,8 @@ fn parse_fn_header(code: &str) -> Option<(bool, SymbolKind, String, String)> {
     } else if let Some(r) = rest.strip_prefix("consume fn ") {
         (SymbolKind::ConsumeFunction, r)
     } else if let Some(r) = rest.strip_prefix("comptime fn ") {
+        (SymbolKind::Function, r)
+    } else if let Some(r) = rest.strip_prefix("asm fn ") {
         (SymbolKind::Function, r)
     } else {
         let r = rest.strip_prefix("fn ")?;
@@ -1972,6 +1977,26 @@ fn add_member_completions(ty: &str, doc_idx: &DocumentIndex, items: &mut Vec<Com
             for (m, d) in [
                 ("push_byte", "fn push_byte(&mut self, byte: u64)"),
                 ("get_byte", "fn get_byte(&self, idx: u64) -> Option<u64>"),
+                (
+                    "find_byte",
+                    "fn find_byte(&self, byte: u64, from: u64) -> Option<u64>",
+                ),
+                (
+                    "find_byte2",
+                    "fn find_byte2(&self, a: u64, b: u64, from: u64) -> Option<u64>",
+                ),
+                (
+                    "rfind_byte",
+                    "fn rfind_byte(&self, byte: u64, start: u64, end: u64) -> Option<u64>",
+                ),
+                (
+                    "count_byte",
+                    "fn count_byte(&self, byte: u64, start: u64, end: u64) -> u64",
+                ),
+                (
+                    "find_json_escape",
+                    "fn find_json_escape(&self, from: u64) -> Option<u64>",
+                ),
                 ("extend_str", "fn extend_str(&mut self, s: &str)"),
                 ("len", "fn len(&self) -> u64"),
                 ("is_empty", "fn is_empty(&self) -> bool"),
@@ -2023,6 +2048,9 @@ fn add_member_completions(ty: &str, doc_idx: &DocumentIndex, items: &mut Vec<Com
                     "saturating_sub",
                     "fn saturating_sub(self, rhs: Self) -> Self",
                 ),
+                ("wrapping_add", "fn wrapping_add(self, rhs: Self) -> Self"),
+                ("wrapping_sub", "fn wrapping_sub(self, rhs: Self) -> Self"),
+                ("wrapping_mul", "fn wrapping_mul(self, rhs: Self) -> Self"),
                 (
                     "checked_add",
                     "fn checked_add(self, rhs: Self) -> Option<Self>",
@@ -2030,6 +2058,18 @@ fn add_member_completions(ty: &str, doc_idx: &DocumentIndex, items: &mut Vec<Com
                 (
                     "checked_sub",
                     "fn checked_sub(self, rhs: Self) -> Option<Self>",
+                ),
+                (
+                    "checked_mul",
+                    "fn checked_mul(self, rhs: Self) -> Option<Self>",
+                ),
+                (
+                    "checked_div",
+                    "fn checked_div(self, rhs: Self) -> Option<Self>",
+                ),
+                (
+                    "checked_rem",
+                    "fn checked_rem(self, rhs: Self) -> Option<Self>",
                 ),
                 ("try_to_i32", "fn try_to_i32(self) -> Option<i32>"),
                 ("try_to_i64", "fn try_to_i64(self) -> Option<i64>"),

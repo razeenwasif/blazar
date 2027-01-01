@@ -16,25 +16,38 @@ use super::*;
 const MAX_REGION_DEPTH: usize = 64;
 
 pub(super) fn parse(source: &str) -> Result<Program, Diagnostic> {
-    let tokens = lex(source)?;
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        next_site_id: 0,
-        no_struct_lit: false,
-    };
-    parser.parse_program(false)
+    parse_all(source).map_err(|mut ds| ds.remove(0))
 }
 
-pub(super) fn parse_linked_unit(source: &str) -> Result<Program, Diagnostic> {
-    let tokens = lex(source)?;
+pub(super) fn parse_all(source: &str) -> Result<Program, Vec<Diagnostic>> {
+    parse_with_mode(source, false)
+}
+
+pub(super) fn parse_linked_unit_all(source: &str) -> Result<Program, Vec<Diagnostic>> {
+    parse_with_mode(source, true)
+}
+
+fn parse_with_mode(source: &str, force_generics: bool) -> Result<Program, Vec<Diagnostic>> {
+    let tokens = lex(source).map_err(|d| vec![d])?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         next_site_id: 0,
         no_struct_lit: false,
+        errors: Vec::new(),
     };
-    parser.parse_program(true)
+    let mut prog = match parser.parse_program(force_generics) {
+        Ok(p) => p,
+        Err(d) => {
+            parser.record_error(d);
+            return Err(crate::diag::dedup_and_cap(parser.errors));
+        }
+    };
+    if !parser.errors.is_empty() {
+        return Err(crate::diag::dedup_and_cap(parser.errors));
+    }
+    prog.generics.source_text = source.to_string();
+    Ok(prog)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +75,9 @@ enum TokenKind {
     KwAs,
     KwDyn,
     Star,
+    Slash,
+    Percent,
+    Caret,
     KwCancel,
     KwComptime,
     KwType,
@@ -130,6 +146,10 @@ enum TokenKind {
 struct Token {
     kind: TokenKind,
     line: usize,
+    col: usize,
+    end_col: usize,
+    /// Second half of `<<` or `>>`. Angles stay separate tokens so `Vec<Vec<u64>>` still closes.
+    joined: bool,
 }
 
 fn is_reserved_keyword(s: &str) -> bool {
@@ -163,12 +183,35 @@ fn is_reserved_keyword(s: &str) -> bool {
     )
 }
 
+// Use the compiler lexer for repair candidates: comments (including nested
+// block comments), literals and escaped strings must never receive edits.
+pub(crate) fn diagnostic_tokens(source: &str, line: usize) -> Vec<(usize, usize)> {
+    lex(source)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.line == line && t.kind != TokenKind::Eof)
+        .map(|t| (t.col, t.end_col))
+        .collect()
+}
+
 fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
+    let mut line_start = 0usize;
     let mut tokens = Vec::new();
+    // Most requests advance monotonically; don't rescan a long line per token.
+    let (mut last, mut column) = (0, 1);
+    let mut col_at = |ls: usize, idx: usize| {
+        if last < ls || last > idx {
+            last = ls;
+            column = 1;
+        }
+        column += source[last..idx].chars().count();
+        last = idx;
+        column
+    };
 
     while i < len {
         let b = bytes[i];
@@ -176,6 +219,7 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         if b == b'\n' {
             line += 1;
             i += 1;
+            line_start = i;
             continue;
         }
         if b == b' ' || b == b'\t' || b == b'\r' {
@@ -194,12 +238,14 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             if i + 1 < len && bytes[i + 1] == b'*' {
                 let start_line = line;
+                let start_col = col_at(line_start, i);
                 i += 2;
                 let mut depth = 1usize;
                 while i < len && depth > 0 {
                     if bytes[i] == b'\n' {
                         line += 1;
                         i += 1;
+                        line_start = i;
                     } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                         depth += 1;
                         i += 2;
@@ -211,15 +257,14 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     }
                 }
                 if depth > 0 {
-                    return Err(Diagnostic::new(
-                        "E-PARSE",
-                        start_line,
-                        "unclosed block comment",
-                    ));
+                    return Err(
+                        Diagnostic::new("E-PARSE", start_line, "unclosed block comment")
+                            .with_col_span(start_col, start_col + 2),
+                    );
                 }
                 continue;
             }
-            return Err(Diagnostic::new("E-PARSE", line, "unexpected character `/`"));
+            // A lone `/` is division; it is lexed with the other punctuation below.
         }
 
         // Identifiers & keywords
@@ -279,16 +324,25 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 "_" => TokenKind::Underscore,
                 _ => {
                     if is_reserved_keyword(text) {
+                        let col = col_at(line_start, start);
                         return Err(Diagnostic::new(
                             "E-PARSE",
                             line,
                             format!("reserved keyword `{text}` cannot be used as an identifier"),
-                        ));
+                        )
+                        .with_col_span(col, col + text.chars().count()));
                     }
                     TokenKind::Ident(text.to_string())
                 }
             };
-            tokens.push(Token { kind, line });
+            let col = col_at(line_start, start);
+            tokens.push(Token {
+                kind,
+                line,
+                col,
+                end_col: col + text.chars().count(),
+                joined: false,
+            });
             continue;
         }
 
@@ -300,7 +354,9 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1;
             }
             if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                return Err(Diagnostic::new("E-PARSE", line, "invalid integer literal"));
+                let col = col_at(line_start, start);
+                return Err(Diagnostic::new("E-PARSE", line, "invalid integer literal")
+                    .with_col_span(col, col_at(line_start, i) + 1));
             }
             // Keep the two dots of a range separate from a decimal point.
             if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
@@ -308,24 +364,34 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 while bytes.get(i).is_some_and(u8::is_ascii_digit) {
                     i += 1;
                 }
+                let col = col_at(line_start, start);
                 tokens.push(Token {
+                    joined: false,
                     kind: TokenKind::Decimal(source[start..i].replace('_', "")),
                     line,
+                    col,
+                    end_col: col + source[start..i].chars().count(),
                 });
                 continue;
             }
             let raw = &source[start..i];
             let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+            let col = col_at(line_start, start);
+            let end_col = col + raw.chars().count();
             let value = cleaned.parse::<u64>().map_err(|_| {
                 Diagnostic::new(
                     "E-PARSE",
                     line,
                     format!("integer literal `{raw}` out of range for u64"),
                 )
+                .with_col_span(col, end_col)
             })?;
             tokens.push(Token {
+                joined: false,
                 kind: TokenKind::Int(value),
                 line,
+                col,
+                end_col,
             });
             continue;
         }
@@ -333,6 +399,7 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         // String literals
         if b == b'"' {
             let start_line = line;
+            let start_col = col_at(line_start, i);
             i += 1;
             let mut s = String::new();
             let mut closed = false;
@@ -389,18 +456,26 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "unclosed string literal",
                 ));
             }
+            let end_col = col_at(line_start, i);
             tokens.push(Token {
+                joined: false,
                 kind: TokenKind::Str(s),
                 line: start_line,
+                col: start_col,
+                end_col,
             });
             continue;
         }
 
         // Punctuation
         // Reject an invalid item start before scanning later punctuation.
-        if tokens.is_empty() {
-            return Err(Diagnostic::new("E-PARSE", line, "expected a declaration"));
+        let tok_start = i;
+        if tokens.is_empty() && b != b'@' {
+            let col = col_at(line_start, tok_start);
+            return Err(Diagnostic::new("E-PARSE", line, "expected a declaration")
+                .with_col_span(col, col + 1));
         }
+        let joined = matches!(b, b'<' | b'>') && i > 0 && bytes[i - 1] == b;
         let kind = match b {
             b'[' => {
                 i += 1;
@@ -515,6 +590,18 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1;
                 TokenKind::Star
             }
+            b'/' => {
+                i += 1;
+                TokenKind::Slash
+            }
+            b'^' => {
+                i += 1;
+                TokenKind::Caret
+            }
+            b'%' => {
+                i += 1;
+                TokenKind::Percent
+            }
             b'@' => {
                 i += 1;
                 TokenKind::At
@@ -542,19 +629,33 @@ fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             _ => {
                 let ch = source[i..].chars().next().unwrap_or('?');
+                let col = col_at(line_start, tok_start);
                 return Err(Diagnostic::new(
                     "E-PARSE",
                     line,
                     format!("unexpected character `{ch}`"),
-                ));
+                )
+                .with_col_span(col, col + 1));
             }
         };
-        tokens.push(Token { kind, line });
+        let col = col_at(line_start, tok_start);
+        let end_col = col_at(line_start, i);
+        tokens.push(Token {
+            kind,
+            line,
+            col,
+            end_col,
+            joined,
+        });
     }
 
+    let eof_col = col_at(line_start, len);
     tokens.push(Token {
+        joined: false,
         kind: TokenKind::Eof,
         line,
+        col: eof_col,
+        end_col: eof_col,
     });
     Ok(tokens)
 }
@@ -564,6 +665,7 @@ struct Parser {
     pos: usize,
     next_site_id: usize,
     no_struct_lit: bool,
+    errors: Vec<Diagnostic>,
 }
 
 impl Parser {
@@ -576,6 +678,16 @@ impl Parser {
         &self.tokens[self.pos]
     }
 
+    /// `<<` or `>>`, which reach the parser as two touching angle tokens.
+    fn peek_shift(&self) -> Option<crate::impl_trait::BinOp> {
+        let next = self.tokens.get(self.pos + 1).filter(|t| t.joined)?;
+        match (&self.peek().kind, &next.kind) {
+            (TokenKind::LAngle, TokenKind::LAngle) => Some(crate::impl_trait::BinOp::Shl),
+            (TokenKind::RAngle, TokenKind::RAngle) => Some(crate::impl_trait::BinOp::Shr),
+            _ => None,
+        }
+    }
+
     fn advance(&mut self) -> Token {
         let tok = self.tokens[self.pos].clone();
         if self.pos + 1 < self.tokens.len() {
@@ -584,15 +696,136 @@ impl Parser {
         tok
     }
 
+    fn record_error(&mut self, d: Diagnostic) {
+        if self.errors.len() < crate::MAX_ERRORS {
+            self.errors.push(d);
+        }
+    }
+
     fn err(&self, message: impl Into<String>) -> Diagnostic {
-        Diagnostic::new("E-PARSE", self.peek().line, message)
+        let tok = self.peek();
+        Diagnostic::new("E-PARSE", tok.line, message).with_col_span(tok.col, tok.end_col)
+    }
+
+    fn missing_semi_err(&self, message: &str) -> Diagnostic {
+        if self.pos > 0 {
+            let prev = &self.tokens[self.pos - 1];
+            let insert_col = prev.end_col.max(prev.col);
+            Diagnostic::new("E-PARSE", prev.line, message)
+                .with_col_span(insert_col, insert_col)
+                .with_help("add a trailing `;` at the end of the statement")
+                .with_fix(crate::TextEdit {
+                    line: prev.line,
+                    col: insert_col,
+                    end_line: prev.line,
+                    end_col: insert_col,
+                    replacement: ";".to_string(),
+                    description: "insert missing `;`".to_string(),
+                })
+        } else {
+            self.err(message)
+                .with_help("add a trailing `;` at the end of the statement")
+        }
     }
 
     fn expect(&mut self, expected: TokenKind, message: &str) -> Result<usize, Diagnostic> {
         if self.peek().kind == expected {
             Ok(self.advance().line)
+        } else if expected == TokenKind::Semi {
+            Err(self.missing_semi_err(message))
         } else {
             Err(self.err(message))
+        }
+    }
+
+    fn is_generics_item_start(&self) -> bool {
+        match &self.peek().kind {
+            TokenKind::KwTrait
+            | TokenKind::KwType
+            | TokenKind::KwStruct
+            | TokenKind::KwEnum
+            | TokenKind::KwUse
+            | TokenKind::KwImpl
+            | TokenKind::KwPub
+            | TokenKind::KwFn
+            | TokenKind::At => true,
+            TokenKind::Ident(n)
+                if (n == "test" || n == "bench")
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Str(_))
+                    ) =>
+            {
+                true
+            }
+            TokenKind::Ident(n)
+                if n == "asm"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::KwFn)
+                    ) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sync_to_next_item(&mut self) {
+        let start_pos = self.pos;
+        let mut brace_depth = 0usize;
+        while self.peek().kind != TokenKind::Eof {
+            if self.pos > start_pos && brace_depth == 0 && self.is_generics_item_start() {
+                break;
+            }
+            match self.peek().kind {
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.advance();
+                }
+                TokenKind::RBrace => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                        self.advance();
+                        if brace_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        self.advance();
+                    }
+                }
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+    }
+
+    fn sync_to_next_stmt(&mut self) {
+        let start_pos = self.pos;
+        let mut brace_depth = 0usize;
+        while self.peek().kind != TokenKind::Eof {
+            match self.peek().kind {
+                TokenKind::Semi if brace_depth == 0 => {
+                    self.advance();
+                    return;
+                }
+                TokenKind::RBrace if brace_depth == 0 => return,
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.advance();
+                }
+                TokenKind::RBrace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    self.advance();
+                    if brace_depth == 0 && self.pos > start_pos {
+                        return;
+                    }
+                }
+                _ => {
+                    self.advance();
+                }
+            }
         }
     }
 
@@ -795,31 +1028,53 @@ impl Parser {
                 continue;
             }
             if is_generics {
-                match self.peek().kind {
-                    TokenKind::KwTrait => generics.traits.push(self.g_trait_def()?),
-                    TokenKind::KwStruct => generics.structs.push(self.g_struct_def()?),
+                let before_pos = self.pos;
+                let item_res: Result<(), Diagnostic> = match self.peek().kind {
+                    TokenKind::KwTrait => self.g_trait_def().map(|x| generics.traits.push(x)),
+                    TokenKind::KwType => self
+                        .g_refinement_def()
+                        .map(|x| generics.refinements.push(x)),
+                    TokenKind::KwPub
+                        if matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::KwType)
+                        ) =>
+                    {
+                        self.g_refinement_def()
+                            .map(|x| generics.refinements.push(x))
+                    }
+                    TokenKind::KwStruct => self.g_struct_def().map(|x| generics.structs.push(x)),
                     TokenKind::KwPub
                         if matches!(
                             self.tokens.get(self.pos + 1).map(|t| &t.kind),
                             Some(TokenKind::KwStruct)
                         ) =>
                     {
-                        generics.structs.push(self.g_struct_def()?)
+                        self.g_struct_def().map(|x| generics.structs.push(x))
                     }
-                    TokenKind::KwEnum => generics.enums.push(self.g_enum_def()?),
+                    TokenKind::KwEnum => self.g_enum_def().map(|x| generics.enums.push(x)),
                     TokenKind::KwPub
                         if matches!(
                             self.tokens.get(self.pos + 1).map(|t| &t.kind),
                             Some(TokenKind::KwEnum)
                         ) =>
                     {
-                        generics.enums.push(self.g_enum_def()?)
+                        self.g_enum_def().map(|x| generics.enums.push(x))
                     }
-                    TokenKind::KwUse => {
-                        self.g_std_use_decl()?;
+                    TokenKind::KwUse => self.g_std_use_decl(),
+                    TokenKind::KwImpl => self.g_impl_def().map(|x| generics.impls.push(x)),
+                    TokenKind::At | TokenKind::KwPub | TokenKind::KwFn => {
+                        self.g_fn_def().map(|x| generics.functions.push(x))
                     }
-                    TokenKind::KwImpl => generics.impls.push(self.g_impl_def()?),
-                    TokenKind::KwPub | TokenKind::KwFn => generics.functions.push(self.g_fn_def()?),
+                    TokenKind::Ident(ref n)
+                        if n == "asm"
+                            && matches!(
+                                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                                Some(TokenKind::KwFn)
+                            ) =>
+                    {
+                        self.g_fn_def().map(|x| generics.functions.push(x))
+                    }
                     TokenKind::Ident(ref n)
                         if n == "test"
                             && matches!(
@@ -827,7 +1082,7 @@ impl Parser {
                                 Some(TokenKind::Str(_))
                             ) =>
                     {
-                        generics.tests.push(self.g_test_def()?)
+                        self.g_test_def().map(|x| generics.tests.push(x))
                     }
                     TokenKind::Ident(ref n)
                         if n == "bench"
@@ -836,12 +1091,19 @@ impl Parser {
                                 Some(TokenKind::Str(_))
                             ) =>
                     {
-                        generics.benches.push(self.g_bench_def()?)
+                        self.g_bench_def().map(|x| generics.benches.push(x))
                     }
-                    _ => {
-                        return Err(self.err(
-                            "expected `trait`, `struct`, `enum`, `impl`, `fn`, or `test` item",
-                        ));
+                    _ => Err(self.err(
+                        "expected `trait`, `type`, `struct`, `enum`, `impl`, `fn`, `@budget`, or `test` item",
+                    )),
+                };
+                if let Err(d) = item_res {
+                    self.record_error(d);
+                    if self.errors.len() >= crate::MAX_ERRORS {
+                        break;
+                    }
+                    if self.pos == before_pos || !self.is_generics_item_start() {
+                        self.sync_to_next_item();
                     }
                 }
                 continue;

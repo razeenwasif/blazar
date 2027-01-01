@@ -74,6 +74,8 @@ impl Parser {
         for i in 0..toks.len() {
             match &toks[i].kind {
                 TokenKind::KwEnum
+                | TokenKind::KwType
+                | TokenKind::At
                 | TokenKind::KwMatch
                 | TokenKind::KwWhile
                 | TokenKind::KwBreak
@@ -81,6 +83,7 @@ impl Parser {
                 | TokenKind::AndAnd
                 | TokenKind::OrOr
                 | TokenKind::KwAs => return true,
+                TokenKind::Ident(n) if n == "requires" || n == "ensures" => return true,
                 TokenKind::Minus
                     if matches!(
                         toks.get(i.saturating_sub(1)).map(|p| &p.kind),
@@ -207,8 +210,14 @@ impl Parser {
                                     | "push_str"
                                     | "saturating_add"
                                     | "saturating_sub"
+                                    | "wrapping_add"
+                                    | "wrapping_sub"
+                                    | "wrapping_mul"
                                     | "checked_add"
                                     | "checked_sub"
+                                    | "checked_mul"
+                                    | "checked_div"
+                                    | "checked_rem"
                                     | "try_to_i32"
                                     | "try_to_i64"
                                     | "try_to_u64"
@@ -220,7 +229,19 @@ impl Parser {
                 _ => {}
             }
         }
-        false
+        // Plain Core functions may have no collection, test or main marker.
+        // Preserve the dedicated legacy trait and impl dialects.
+        toks.iter().any(|t| t.kind == TokenKind::KwFn)
+            && (toks
+                .iter()
+                .any(|t| matches!(t.kind, TokenKind::KwLet | TokenKind::KwReturn))
+                || toks.windows(2).any(|w| {
+                    matches!(w[0].kind, TokenKind::LParen | TokenKind::KwFn)
+                        && w[1].kind == TokenKind::LBrace
+                }))
+            && !toks
+                .iter()
+                .any(|t| matches!(t.kind, TokenKind::KwTrait | TokenKind::KwImpl))
     }
 
     pub(super) fn g_std_use_decl(&mut self) -> Result<(), Diagnostic> {
@@ -417,7 +438,13 @@ impl Parser {
         }
         self.advance();
         let mut preds = Vec::new();
-        while self.peek().kind != TokenKind::LBrace && self.peek().kind != TokenKind::Eof {
+        while self.peek().kind != TokenKind::LBrace
+            && self.peek().kind != TokenKind::Eof
+            && !matches!(
+                &self.peek().kind,
+                TokenKind::Ident(s) if s == "requires" || s == "ensures"
+            )
+        {
             let (ty_param, line) = self.expect_ident("type parameter in `where` clause")?;
             self.expect(TokenKind::Colon, "expected `:` in `where` predicate")?;
             let mut bounds = Vec::new();
@@ -673,6 +700,253 @@ impl Parser {
         })
     }
 
+    fn format_token_range(&self, start: usize, end: usize) -> String {
+        let mut out = String::new();
+        let slice = &self.tokens[start..end.min(self.tokens.len())];
+        for (idx, tok) in slice.iter().enumerate() {
+            let text = match &tok.kind {
+                TokenKind::Ident(s) => s.clone(),
+                TokenKind::Int(n) => n.to_string(),
+                TokenKind::Decimal(s) => s.clone(),
+                TokenKind::Str(s) => format!("{s:?}"),
+                TokenKind::KwTrue => "true".into(),
+                TokenKind::KwFalse => "false".into(),
+                TokenKind::KwSelfValue => "self".into(),
+                TokenKind::KwSelfType => "Self".into(),
+                TokenKind::KwAs => "as".into(),
+                TokenKind::KwIf => "if".into(),
+                TokenKind::KwElse => "else".into(),
+                TokenKind::KwMatch => "match".into(),
+                TokenKind::KwLet => "let".into(),
+                TokenKind::KwMut => "mut".into(),
+                TokenKind::Underscore => "_".into(),
+                TokenKind::LBrace => "{".into(),
+                TokenKind::RBrace => "}".into(),
+                TokenKind::LParen => "(".into(),
+                TokenKind::RParen => ")".into(),
+                TokenKind::Comma => ",".into(),
+                TokenKind::Semi => ";".into(),
+                TokenKind::Colon => ":".into(),
+                TokenKind::Dot => ".".into(),
+                TokenKind::ColonColon => "::".into(),
+                TokenKind::Eq => "=".into(),
+                TokenKind::FatArrow => "=>".into(),
+                TokenKind::Plus => "+".into(),
+                TokenKind::Minus => "-".into(),
+                TokenKind::Star => "*".into(),
+                TokenKind::Slash => "/".into(),
+                TokenKind::Percent => "%".into(),
+                TokenKind::EqEq => "==".into(),
+                TokenKind::NotEq => "!=".into(),
+                TokenKind::LAngle => "<".into(),
+                TokenKind::RAngle => ">".into(),
+                TokenKind::Le => "<=".into(),
+                TokenKind::Ge => ">=".into(),
+                TokenKind::AndAnd => "&&".into(),
+                TokenKind::OrOr => "||".into(),
+                TokenKind::Bang => "!".into(),
+                TokenKind::Amp => "&".into(),
+                TokenKind::Pipe => "|".into(),
+                TokenKind::Caret => "^".into(),
+                _ => String::new(),
+            };
+            if text.is_empty() {
+                continue;
+            }
+            if idx > 0 {
+                let prev = &slice[idx - 1].kind;
+                let no_space = tok.joined
+                    || matches!(
+                        tok.kind,
+                        TokenKind::RParen
+                            | TokenKind::Comma
+                            | TokenKind::Dot
+                            | TokenKind::ColonColon
+                    )
+                    || matches!(
+                        prev,
+                        TokenKind::LParen
+                            | TokenKind::Dot
+                            | TokenKind::ColonColon
+                            | TokenKind::Bang
+                    )
+                    || (tok.kind == TokenKind::LParen && matches!(prev, TokenKind::Ident(_)));
+                if !no_space {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&text);
+        }
+        out
+    }
+
+    pub(super) fn g_refinement_def(&mut self) -> Result<GRefinementDef, Diagnostic> {
+        let public = if self.peek().kind == TokenKind::KwPub {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let line = self.expect(TokenKind::KwType, "expected `type`")?;
+        let (name, _) = self.expect_ident("refinement type name")?;
+        self.expect(TokenKind::Eq, "expected `=` after refinement type name")?;
+        let base = self.g_type()?;
+        self.expect(
+            TokenKind::KwWhere,
+            "expected `where <predicate>` in refinement type definition",
+        )?;
+        let pred_start = self.pos;
+        let prev = self.no_struct_lit;
+        self.no_struct_lit = true;
+        let pred_res = self.g_expr();
+        self.no_struct_lit = prev;
+        let predicate = pred_res?;
+        let pred_text = self.format_token_range(pred_start, self.pos);
+        if self.peek().kind == TokenKind::Semi {
+            self.advance();
+        }
+        Ok(GRefinementDef {
+            public,
+            name,
+            base,
+            predicate,
+            pred_text,
+            line,
+        })
+    }
+
+    fn g_opt_budget_attr(&mut self) -> Result<Option<BudgetSpec>, Diagnostic> {
+        if self.peek().kind != TokenKind::At {
+            return Ok(None);
+        }
+        let line = self.advance().line;
+        let (attr_name, attr_line) = self.expect_ident("attribute name after `@`")?;
+        if attr_name != "budget" {
+            return Err(Diagnostic::new(
+                "E-PARSE",
+                attr_line,
+                format!("unknown attribute `@{attr_name}`; expected `@budget(...)`"),
+            ));
+        }
+        self.expect(TokenKind::LParen, "expected `(` after `@budget`")?;
+        let mut max_heap_allocs: Option<u64> = None;
+        let mut max_buffer_copies: Option<u64> = None;
+        let mut max_alloc_bytes: Option<u64> = None;
+        while self.peek().kind != TokenKind::RParen {
+            if self.peek().kind == TokenKind::Eof {
+                return Err(self.err("unexpected end of file in `@budget(...)`"));
+            }
+            let (key, kline) = self.expect_ident("budget key")?;
+            self.expect(TokenKind::Eq, "expected `=` after budget key")?;
+            let val = match self.peek().kind {
+                TokenKind::Int(n) => {
+                    self.advance();
+                    n
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E-BUDGET-002",
+                        kline,
+                        format!(
+                            "budget key `{key}` requires a non-negative integer literal"
+                        ),
+                    ));
+                }
+            };
+            match key.as_str() {
+                "max_heap_allocs" => {
+                    if max_heap_allocs.replace(val).is_some() {
+                        return Err(Diagnostic::new(
+                            "E-BUDGET-002",
+                            kline,
+                            "duplicate `max_heap_allocs` key in `@budget(...)`",
+                        ));
+                    }
+                }
+                "max_buffer_copies" => {
+                    if max_buffer_copies.replace(val).is_some() {
+                        return Err(Diagnostic::new(
+                            "E-BUDGET-002",
+                            kline,
+                            "duplicate `max_buffer_copies` key in `@budget(...)`",
+                        ));
+                    }
+                }
+                "max_alloc_bytes" => {
+                    if max_alloc_bytes.replace(val).is_some() {
+                        return Err(Diagnostic::new(
+                            "E-BUDGET-002",
+                            kline,
+                            "duplicate `max_alloc_bytes` key in `@budget(...)`",
+                        ));
+                    }
+                }
+                other => {
+                    return Err(Diagnostic::new(
+                        "E-BUDGET-002",
+                        kline,
+                        format!(
+                            "unknown `@budget` key `{other}`; expected `max_heap_allocs`, `max_buffer_copies`, or `max_alloc_bytes`"
+                        ),
+                    ));
+                }
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen, "expected `)` closing `@budget(...)`")?;
+        if max_heap_allocs.is_none() && max_buffer_copies.is_none() && max_alloc_bytes.is_none() {
+            return Err(Diagnostic::new(
+                "E-BUDGET-002",
+                line,
+                "`@budget(...)` must specify at least one of `max_heap_allocs`, `max_buffer_copies`, or `max_alloc_bytes`",
+            ));
+        }
+        if self.peek().kind == TokenKind::At {
+            return Err(Diagnostic::new(
+                "E-BUDGET-002",
+                self.peek().line,
+                "duplicate attribute; combine limits into a single `@budget(...)`",
+            ));
+        }
+        Ok(Some(BudgetSpec {
+            max_heap_allocs,
+            max_buffer_copies,
+            max_alloc_bytes,
+            line,
+        }))
+    }
+
+    fn g_contracts(&mut self) -> Result<(Vec<ContractClause>, Vec<ContractClause>), Diagnostic> {
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        loop {
+            let is_req = match &self.peek().kind {
+                TokenKind::Ident(s) if s == "requires" => true,
+                TokenKind::Ident(s) if s == "ensures" => false,
+                _ => break,
+            };
+            let line = self.advance().line;
+            let expr_start = self.pos;
+            let prev = self.no_struct_lit;
+            self.no_struct_lit = true;
+            let expr_res = self.g_expr();
+            self.no_struct_lit = prev;
+            let expr = expr_res?;
+            let text = self.format_token_range(expr_start, self.pos);
+            let clause = ContractClause { expr, text, line };
+            if is_req {
+                requires.push(clause);
+            } else {
+                ensures.push(clause);
+            }
+        }
+        Ok((requires, ensures))
+    }
+
     pub(super) fn g_impl_def(&mut self) -> Result<GImplDef, Diagnostic> {
         let line = self.expect(TokenKind::KwImpl, "expected `impl`")?;
         let type_params = self.g_type_params()?;
@@ -686,13 +960,18 @@ impl Parser {
             if self.peek().kind == TokenKind::Eof {
                 return Err(self.err("unexpected end of file in `impl` body"));
             }
+            let budget = self.g_opt_budget_attr()?;
             let sig = self.g_method_sig()?;
+            let (requires, ensures) = self.g_contracts()?;
             let body = self.g_block()?;
             methods.push(GImplMethod {
                 name: sig.name,
                 self_mode: sig.self_mode,
                 params: sig.params,
                 ret: sig.ret,
+                requires,
+                ensures,
+                budget,
                 body,
                 line: sig.line,
             });
@@ -709,12 +988,15 @@ impl Parser {
     }
 
     pub(super) fn g_fn_def(&mut self) -> Result<GFnDef, Diagnostic> {
+        let budget = self.g_opt_budget_attr()?;
         let public = if self.peek().kind == TokenKind::KwPub {
             self.advance();
             true
         } else {
             false
         };
+        let is_asm = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "asm");
+        let asm_line = if is_asm { Some(self.advance().line) } else { None };
         let line = self.expect(TokenKind::KwFn, "expected `fn`")?;
         let (name, _) = self.expect_ident("function name")?;
         let type_params = self.g_type_params()?;
@@ -750,6 +1032,42 @@ impl Parser {
             GType::Unit
         };
         let where_preds = self.g_where_clause()?;
+        let (mut requires, mut ensures) = self.g_contracts()?;
+        let asm_kernel = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "kernel") {
+            let kline = self.advance().line;
+            let spec = match self.peek().kind.clone() {
+                TokenKind::Str(s) => {
+                    self.advance();
+                    s
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        "E-ASM-001",
+                        self.peek().line,
+                        "expected string literal kernel specifier after `kernel`, e.g. `kernel \"bytes.sasm::find_byte\"`",
+                    ));
+                }
+            };
+            if !is_asm {
+                return Err(Diagnostic::new(
+                    "E-ASM-001",
+                    kline,
+                    "`kernel` clause is only valid on `asm fn` declarations",
+                ));
+            }
+            let (more_req, more_ens) = self.g_contracts()?;
+            requires.extend(more_req);
+            ensures.extend(more_ens);
+            Some(AsmKernelSpec { spec, line: kline })
+        } else if is_asm {
+            return Err(Diagnostic::new(
+                "E-ASM-001",
+                asm_line.unwrap_or(line),
+                "`asm fn` requires a `kernel \"<file>.sasm::<name>\"` clause before its safe fallback body",
+            ));
+        } else {
+            None
+        };
         let body = self.g_block()?;
         Ok(GFnDef {
             public,
@@ -758,9 +1076,28 @@ impl Parser {
             params,
             ret,
             where_preds,
+            requires,
+            ensures,
+            budget,
+            asm_kernel,
             body,
             line,
         })
+    }
+
+    fn is_g_stmt_start(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::KwLet
+                | TokenKind::KwReturn
+                | TokenKind::KwFor
+                | TokenKind::KwWhile
+                | TokenKind::KwIf
+                | TokenKind::KwBreak
+                | TokenKind::KwContinue
+                | TokenKind::KwMatch
+                | TokenKind::Ident(_)
+        )
     }
 
     fn g_block(&mut self) -> Result<GBlock, Diagnostic> {
@@ -771,269 +1108,303 @@ impl Parser {
             if self.peek().kind == TokenKind::Eof {
                 return Err(self.err("unexpected end of file in block"));
             }
-            match self.peek().kind {
-                TokenKind::KwLet => {
-                    let line = self.advance().line;
-                    let mutable = if self.peek().kind == TokenKind::KwMut {
-                        self.advance();
-                        true
-                    } else {
-                        false
-                    };
-                    let (name, _) = if self.peek().kind == TokenKind::Underscore {
-                        (String::from("_"), self.advance().line)
-                    } else {
-                        self.expect_ident("variable name")?
-                    };
-                    let ty = if self.peek().kind == TokenKind::Colon {
-                        self.advance();
-                        Some(self.g_type()?)
-                    } else {
-                        None
-                    };
-                    self.expect(TokenKind::Eq, "expected `=` in `let`")?;
-                    let init = self.g_expr()?;
-                    self.expect(TokenKind::Semi, "expected `;` after `let`")?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::Let {
-                            mutable,
-                            name,
-                            ty,
-                            init,
-                        },
-                    });
-                }
-                TokenKind::KwReturn => {
-                    let line = self.advance().line;
-                    let val = if self.peek().kind == TokenKind::Semi {
-                        None
-                    } else {
-                        Some(self.g_expr()?)
-                    };
-                    self.expect(TokenKind::Semi, "expected `;` after `return`")?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::Return(val),
-                    });
-                }
-                TokenKind::KwFor => {
-                    let line = self.advance().line;
-                    let (var, _) = self.expect_ident("loop variable")?;
-                    self.expect(TokenKind::KwIn, "expected `in`")?;
-                    let start = self.g_expr()?;
-                    self.expect(TokenKind::DotDot, "expected `..`")?;
-                    let end = self.g_expr_no_struct()?;
-                    let body = self.g_block()?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::ForRange {
-                            var,
-                            start,
-                            end,
-                            body,
-                        },
-                    });
-                }
-                TokenKind::KwWhile => {
-                    let line = self.advance().line;
-                    let cond = self.g_expr_no_struct()?;
-                    let body = self.g_block()?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::While { cond, body },
-                    });
-                }
-                TokenKind::KwBreak => {
-                    let line = self.advance().line;
-                    self.expect(TokenKind::Semi, "expected `;` after `break`")?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::Break,
-                    });
-                }
-                TokenKind::KwContinue => {
-                    let line = self.advance().line;
-                    self.expect(TokenKind::Semi, "expected `;` after `continue`")?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::Continue,
-                    });
-                }
-                TokenKind::Ident(ref n)
-                    if matches!(n.as_str(), "defer" | "scope" | "spawn" | "select")
-                        && matches!(
-                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                            Some(TokenKind::LBrace)
-                        ) =>
-                {
-                    let (kw, line) = self.expect_ident("concurrency statement")?;
-                    let kind = match kw.as_str() {
-                        "defer" => GStmtKind::Defer(Box::new(self.g_block()?)),
-                        "scope" => GStmtKind::Scope(Box::new(self.g_block()?)),
-                        "spawn" => GStmtKind::Spawn {
-                            body: Box::new(self.g_block()?),
-                            captures: Vec::new(),
-                        },
-                        "select" => GStmtKind::Select {
-                            arms: self.g_select_arms()?,
-                        },
-                        _ => unreachable!(),
-                    };
-                    if self.peek().kind == TokenKind::Semi {
-                        self.advance();
-                    }
-                    stmts.push(GStmt { line, kind });
-                }
-                TokenKind::Ident(ref n)
-                    if matches!(n.as_str(), "assert" | "assert_eq" | "println")
-                        && matches!(
-                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                            Some(TokenKind::LParen)
-                        ) =>
-                {
-                    let (kw, line) = self.expect_ident("builtin statement")?;
-                    let mut args = self.g_arg_list()?;
-                    self.expect(TokenKind::Semi, "expected `;` after builtin statement")?;
-                    let kind = match kw.as_str() {
-                        "assert" => {
-                            if args.len() != 1 {
-                                return Err(Diagnostic::new(
-                                    "E-PARSE",
-                                    line,
-                                    "`assert(...)` expects 1 argument",
-                                ));
-                            }
-                            GStmtKind::Assert {
-                                cond: Box::new(args.remove(0)),
-                            }
-                        }
-                        "assert_eq" => {
-                            if args.len() != 2 {
-                                return Err(Diagnostic::new(
-                                    "E-PARSE",
-                                    line,
-                                    "`assert_eq(a, b)` expects 2 arguments",
-                                ));
-                            }
-                            let right = args.pop().unwrap();
-                            let left = args.pop().unwrap();
-                            GStmtKind::AssertEq {
-                                left: Box::new(left),
-                                right: Box::new(right),
-                            }
-                        }
-                        "println" => {
-                            if args.len() != 1 {
-                                return Err(Diagnostic::new(
-                                    "E-PARSE",
-                                    line,
-                                    "`println(...)` expects 1 argument",
-                                ));
-                            }
-                            GStmtKind::Println(Box::new(args.remove(0)))
-                        }
-                        _ => unreachable!(),
-                    };
-                    stmts.push(GStmt { line, kind });
-                }
-                TokenKind::KwMatch => {
-                    let mexpr = self.g_match_expr()?;
-                    if self.peek().kind == TokenKind::RBrace {
-                        tail = Some(Box::new(mexpr));
+            let before_pos = self.pos;
+            match self.g_block_stmt(&mut stmts, &mut tail) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(d) => {
+                    let is_missing_semi = d
+                        .suggested_fix
+                        .as_ref()
+                        .is_some_and(|f| f.replacement == ";");
+                    self.record_error(d);
+                    if self.errors.len() >= crate::MAX_ERRORS {
                         break;
                     }
-                    if self.peek().kind == TokenKind::Semi {
-                        self.advance();
+                    if is_missing_semi
+                        && self.pos > before_pos
+                        && (self.is_g_stmt_start() || self.peek().kind == TokenKind::RBrace)
+                    {
+                        continue;
                     }
-                    stmts.push(GStmt {
-                        line: mexpr.line,
-                        kind: GStmtKind::Expr(mexpr),
-                    });
-                }
-                TokenKind::KwIf => {
-                    let line = self.peek().line;
-                    let (cond, then_branch, else_branch) = self.g_if_parts()?;
-                    if self.peek().kind == TokenKind::RBrace {
-                        tail = Some(Box::new(GExpr {
-                            line,
-                            kind: GExprKind::If {
-                                cond: Box::new(cond),
-                                then_branch,
-                                else_branch,
-                            },
-                        }));
-                        break;
-                    }
-                    if self.peek().kind == TokenKind::Semi {
-                        self.advance();
-                    }
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::If {
-                            cond,
-                            then_branch,
-                            else_branch,
-                        },
-                    });
-                }
-                // `x = expr;` / `x += expr;` / `x.f = expr;` / `self.f = expr;` / `*self = expr;`
-                TokenKind::Ident(_) | TokenKind::KwSelfValue if self.is_g_assign_start() => {
-                    let (target, line) = if self.peek().kind == TokenKind::KwSelfValue {
-                        (String::from("self"), self.advance().line)
-                    } else {
-                        self.expect_ident("assignment target")?
-                    };
-                    let field = if self.peek().kind == TokenKind::Dot {
-                        self.advance();
-                        Some(self.expect_ident("field name")?.0)
-                    } else {
-                        None
-                    };
-                    let op = match self.advance().kind {
-                        TokenKind::Eq => AssignOp::Set,
-                        TokenKind::PlusEq => AssignOp::AddAssign,
-                        TokenKind::MinusEq => AssignOp::SubAssign,
-                        _ => unreachable!(),
-                    };
-                    let value = self.g_expr()?;
-                    self.expect(TokenKind::Semi, "expected `;` after assignment")?;
-                    stmts.push(GStmt {
-                        line,
-                        kind: GStmtKind::Assign {
-                            target,
-                            field,
-                            op,
-                            value,
-                        },
-                    });
-                }
-                _ => {
-                    let line = self.peek().line;
-                    let expr = self.g_expr()?;
-                    let is_block_expr = matches!(expr.kind, GExprKind::Block(_));
-                    if self.peek().kind == TokenKind::Semi {
-                        self.advance();
-                        stmts.push(GStmt {
-                            line,
-                            kind: GStmtKind::Expr(expr),
-                        });
-                    } else if self.peek().kind == TokenKind::RBrace {
-                        tail = Some(Box::new(expr));
-                        break;
-                    } else if is_block_expr {
-                        stmts.push(GStmt {
-                            line,
-                            kind: GStmtKind::Expr(expr),
-                        });
-                    } else {
-                        return Err(self.err("expected `;` or `}` after expression"));
-                    }
+                    self.sync_to_next_stmt();
                 }
             }
         }
-        self.expect(TokenKind::RBrace, "expected `}` to close block")?;
+        if self.peek().kind == TokenKind::RBrace {
+            self.advance();
+        } else if self.errors.is_empty() {
+            return Err(self.err("expected `}` to close block"));
+        }
         Ok(GBlock { stmts, tail })
+    }
+
+    fn g_block_stmt(
+        &mut self,
+        stmts: &mut Vec<GStmt>,
+        tail: &mut Option<Box<GExpr>>,
+    ) -> Result<bool, Diagnostic> {
+        match self.peek().kind {
+            TokenKind::KwLet => {
+                let line = self.advance().line;
+                let mutable = if self.peek().kind == TokenKind::KwMut {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let (name, _) = if self.peek().kind == TokenKind::Underscore {
+                    (String::from("_"), self.advance().line)
+                } else {
+                    self.expect_ident("variable name")?
+                };
+                let ty = if self.peek().kind == TokenKind::Colon {
+                    self.advance();
+                    Some(self.g_type()?)
+                } else {
+                    None
+                };
+                self.expect(TokenKind::Eq, "expected `=` in `let`")?;
+                let init = self.g_expr()?;
+                self.expect(TokenKind::Semi, "expected `;` after `let`")?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::Let {
+                        mutable,
+                        name,
+                        ty,
+                        init,
+                    },
+                });
+            }
+            TokenKind::KwReturn => {
+                let line = self.advance().line;
+                let val = if self.peek().kind == TokenKind::Semi {
+                    None
+                } else {
+                    Some(self.g_expr()?)
+                };
+                self.expect(TokenKind::Semi, "expected `;` after `return`")?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::Return(val),
+                });
+            }
+            TokenKind::KwFor => {
+                let line = self.advance().line;
+                let (var, _) = self.expect_ident("loop variable")?;
+                self.expect(TokenKind::KwIn, "expected `in`")?;
+                let start = self.g_expr()?;
+                self.expect(TokenKind::DotDot, "expected `..`")?;
+                let end = self.g_expr_no_struct()?;
+                let body = self.g_block()?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::ForRange {
+                        var,
+                        start,
+                        end,
+                        body,
+                    },
+                });
+            }
+            TokenKind::KwWhile => {
+                let line = self.advance().line;
+                let cond = self.g_expr_no_struct()?;
+                let body = self.g_block()?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::While { cond, body },
+                });
+            }
+            TokenKind::KwBreak => {
+                let line = self.advance().line;
+                self.expect(TokenKind::Semi, "expected `;` after `break`")?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::Break,
+                });
+            }
+            TokenKind::KwContinue => {
+                let line = self.advance().line;
+                self.expect(TokenKind::Semi, "expected `;` after `continue`")?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::Continue,
+                });
+            }
+            TokenKind::Ident(ref n)
+                if matches!(n.as_str(), "defer" | "scope" | "spawn" | "select")
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::LBrace)
+                    ) =>
+            {
+                let (kw, line) = self.expect_ident("concurrency statement")?;
+                let kind = match kw.as_str() {
+                    "defer" => GStmtKind::Defer(Box::new(self.g_block()?)),
+                    "scope" => GStmtKind::Scope(Box::new(self.g_block()?)),
+                    "spawn" => GStmtKind::Spawn {
+                        body: Box::new(self.g_block()?),
+                        captures: Vec::new(),
+                    },
+                    "select" => GStmtKind::Select {
+                        arms: self.g_select_arms()?,
+                    },
+                    _ => unreachable!(),
+                };
+                if self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                }
+                stmts.push(GStmt { line, kind });
+            }
+            TokenKind::Ident(ref n)
+                if matches!(n.as_str(), "assert" | "assert_eq" | "println")
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::LParen)
+                    ) =>
+            {
+                let (kw, line) = self.expect_ident("builtin statement")?;
+                let mut args = self.g_arg_list()?;
+                self.expect(TokenKind::Semi, "expected `;` after builtin statement")?;
+                let kind = match kw.as_str() {
+                    "assert" => {
+                        if args.len() != 1 {
+                            return Err(Diagnostic::new(
+                                "E-PARSE",
+                                line,
+                                "`assert(...)` expects 1 argument",
+                            ));
+                        }
+                        GStmtKind::Assert {
+                            cond: Box::new(args.remove(0)),
+                        }
+                    }
+                    "assert_eq" => {
+                        if args.len() != 2 {
+                            return Err(Diagnostic::new(
+                                "E-PARSE",
+                                line,
+                                "`assert_eq(a, b)` expects 2 arguments",
+                            ));
+                        }
+                        let right = args.pop().unwrap();
+                        let left = args.pop().unwrap();
+                        GStmtKind::AssertEq {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        }
+                    }
+                    "println" => {
+                        if args.len() != 1 {
+                            return Err(Diagnostic::new(
+                                "E-PARSE",
+                                line,
+                                "`println(...)` expects 1 argument",
+                            ));
+                        }
+                        GStmtKind::Println(Box::new(args.remove(0)))
+                    }
+                    _ => unreachable!(),
+                };
+                stmts.push(GStmt { line, kind });
+            }
+            TokenKind::KwMatch => {
+                let mexpr = self.g_match_expr()?;
+                if self.peek().kind == TokenKind::RBrace {
+                    *tail = Some(Box::new(mexpr));
+                    return Ok(true);
+                }
+                if self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                }
+                stmts.push(GStmt {
+                    line: mexpr.line,
+                    kind: GStmtKind::Expr(mexpr),
+                });
+            }
+            TokenKind::KwIf => {
+                let line = self.peek().line;
+                let (cond, then_branch, else_branch) = self.g_if_parts()?;
+                if self.peek().kind == TokenKind::RBrace {
+                    *tail = Some(Box::new(GExpr {
+                        line,
+                        kind: GExprKind::If {
+                            cond: Box::new(cond),
+                            then_branch,
+                            else_branch,
+                        },
+                    }));
+                    return Ok(true);
+                }
+                if self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                }
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                });
+            }
+            // `x = expr;` / `x += expr;` / `x.f = expr;` / `self.f = expr;` / `*self = expr;`
+            TokenKind::Ident(_) | TokenKind::KwSelfValue if self.is_g_assign_start() => {
+                let (target, line) = if self.peek().kind == TokenKind::KwSelfValue {
+                    (String::from("self"), self.advance().line)
+                } else {
+                    self.expect_ident("assignment target")?
+                };
+                let field = if self.peek().kind == TokenKind::Dot {
+                    self.advance();
+                    Some(self.expect_ident("field name")?.0)
+                } else {
+                    None
+                };
+                let op = match self.advance().kind {
+                    TokenKind::Eq => AssignOp::Set,
+                    TokenKind::PlusEq => AssignOp::AddAssign,
+                    TokenKind::MinusEq => AssignOp::SubAssign,
+                    _ => unreachable!(),
+                };
+                let value = self.g_expr()?;
+                self.expect(TokenKind::Semi, "expected `;` after assignment")?;
+                stmts.push(GStmt {
+                    line,
+                    kind: GStmtKind::Assign {
+                        target,
+                        field,
+                        op,
+                        value,
+                    },
+                });
+            }
+            _ => {
+                let line = self.peek().line;
+                let expr = self.g_expr()?;
+                let is_block_expr = matches!(expr.kind, GExprKind::Block(_));
+                if self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                    stmts.push(GStmt {
+                        line,
+                        kind: GStmtKind::Expr(expr),
+                    });
+                } else if self.peek().kind == TokenKind::RBrace {
+                    *tail = Some(Box::new(expr));
+                    return Ok(true);
+                } else if is_block_expr {
+                    stmts.push(GStmt {
+                        line,
+                        kind: GStmtKind::Expr(expr),
+                    });
+                } else {
+                    return Err(self.missing_semi_err("expected `;` or `}` after expression"));
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn g_select_arms(&mut self) -> Result<Vec<GSelectArm>, Diagnostic> {
@@ -1374,7 +1745,7 @@ impl Parser {
     }
 
     fn g_cmp(&mut self) -> Result<GExpr, Diagnostic> {
-        let mut left = self.g_add()?;
+        let mut left = self.g_xor()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => BinOp::Eq,
@@ -1385,6 +1756,41 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 _ => break,
             };
+            let line = self.advance().line;
+            let right = self.g_xor()?;
+            left = GExpr {
+                line,
+                kind: GExprKind::BinOp {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn g_xor(&mut self) -> Result<GExpr, Diagnostic> {
+        let mut left = self.g_shift()?;
+        while self.peek().kind == TokenKind::Caret {
+            let line = self.advance().line;
+            let right = self.g_shift()?;
+            left = GExpr {
+                line,
+                kind: GExprKind::BinOp {
+                    op: BinOp::BitXor,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn g_shift(&mut self) -> Result<GExpr, Diagnostic> {
+        let mut left = self.g_add()?;
+        while let Some(op) = self.peek_shift() {
+            self.advance();
             let line = self.advance().line;
             let right = self.g_add()?;
             left = GExpr {
@@ -1423,13 +1829,19 @@ impl Parser {
 
     fn g_mul(&mut self) -> Result<GExpr, Diagnostic> {
         let mut left = self.g_cast()?;
-        while self.peek().kind == TokenKind::Star {
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
+                _ => break,
+            };
             let line = self.advance().line;
             let right = self.g_cast()?;
             left = GExpr {
                 line,
                 kind: GExprKind::BinOp {
-                    op: BinOp::Mul,
+                    op,
                     left: Box::new(left),
                     right: Box::new(right),
                 },

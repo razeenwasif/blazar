@@ -1048,7 +1048,32 @@ impl<'a> AChecker<'a> {
                     ));
                 }
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => {
+                        if matches!(op, BinOp::Shl | BinOp::Shr)
+                            && matches!(right.kind, AgExprKind::Int(n) if n >= 64)
+                        {
+                            return Err(Diagnostic::new(
+                                "E-ARITH-002",
+                                right.line,
+                                "shift amount must be from 0 to 63",
+                            ));
+                        }
+                        if matches!(op, BinOp::Div | BinOp::Rem)
+                            && matches!(right.kind, AgExprKind::Int(0))
+                        {
+                            return Err(Diagnostic::new(
+                                "E-ARITH-001",
+                                right.line,
+                                "division by a literal zero always fails",
+                            ));
+                        }
                         if !matches!(l, AgType::U64 | AgType::I64) {
                             return Err(Diagnostic::new(
                                 "E-TYPE",

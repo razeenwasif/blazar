@@ -90,6 +90,7 @@ jobs:
           set -euo pipefail
           cd tools/blazar
           cargo test --locked
+          cargo test --release --lib --manifest-path simd/Cargo.toml
           cd runtime
           cargo test --locked
 

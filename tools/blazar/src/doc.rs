@@ -482,9 +482,11 @@ fn extract_item_signature(line: &str) -> Option<(&'static str, String, String)> 
     for (kw, kind) in [
         ("fn ", "fn"),
         ("async fn ", "async fn"),
+        ("asm fn ", "asm fn"),
         ("struct ", "struct"),
         ("enum ", "enum"),
         ("trait ", "trait"),
+        ("type ", "type"),
     ] {
         if let Some(after) = rest.strip_prefix(kw) {
             let name: String = after

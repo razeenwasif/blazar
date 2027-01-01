@@ -9,6 +9,7 @@
 //! - `E-MONO-001`: monomorphization depth limit or recursive struct layout cycle
 //! - `E-TRAIT-003`: unknown trait or impl method signature mismatch
 //! - `E-CAPTURE-001`: mutation through immutable binding or `&self` method
+//! - `E-CAP-001`: operation requires a capability not permitted by the package's `caps = [...]` ceiling
 //! - `E-TYPE`: type mismatch, invalid `Self`, `&str` in struct field, unknown variable/field/fn
 
 use std::collections::{HashMap, HashSet};
@@ -16,347 +17,504 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 use crate::generics::*;
 use crate::impl_trait::{AssignOp, BinOp, SelfMode};
+use crate::stdlib::{Capability, format_caps};
 
 type GResult<T = ()> = std::result::Result<T, Diagnostic>;
 
 const MAX_MONO_DEPTH: usize = 32;
 
-pub(super) fn verify(program: &mut Program) -> GResult {
+pub(super) fn verify_all(program: &mut Program) -> std::result::Result<(), Vec<Diagnostic>> {
     if program.generics.is_empty() {
         return Ok(());
     }
+    let mut errors: Vec<Diagnostic> = Vec::new();
+    verify_inner(program, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::diag::dedup_and_cap(errors))
+    }
+}
 
+fn verify_inner(program: &mut Program, decl_errors: &mut Vec<Diagnostic>) {
     let mut traits: HashMap<String, &GTraitDef> = HashMap::new();
+    let mut refinements: HashMap<String, &GRefinementDef> = HashMap::new();
     let mut structs: HashMap<String, &GStructDef> = HashMap::new();
     let mut enums: HashMap<String, &GEnumDef> = HashMap::new();
     let mut fns: HashMap<String, &GFnDef> = HashMap::new();
 
     // 1. Validate traits
     for tr in &program.generics.traits {
-        if tr.name.contains("__") || is_reserved_builtin_name(&tr.name) {
-            return Err(Diagnostic::new(
-                "E-GEN-001",
-                tr.line,
-                format!(
-                    "trait name `{}` is reserved or contains `__` separator",
-                    tr.name
-                ),
-            ));
-        }
-        if tr.methods.is_empty() {
-            return Err(Diagnostic::new(
-                "E-TRAIT-003",
-                tr.line,
-                format!("trait `{}` must declare at least one method", tr.name),
-            ));
-        }
-        let mut seen = HashSet::new();
-        for m in &tr.methods {
-            if !seen.insert(m.name.as_str()) {
+        let item_res: GResult = (|| {
+            if tr.name.contains("__") || is_reserved_builtin_name(&tr.name) {
                 return Err(Diagnostic::new(
-                    "E-TRAIT-003",
-                    m.line,
-                    format!("duplicate method `{}` in trait `{}`", m.name, tr.name),
+                    "E-GEN-001",
+                    tr.line,
+                    format!(
+                        "trait name `{}` is reserved or contains `__` separator",
+                        tr.name
+                    ),
                 ));
             }
+            if tr.methods.is_empty() {
+                return Err(Diagnostic::new(
+                    "E-TRAIT-003",
+                    tr.line,
+                    format!("trait `{}` must declare at least one method", tr.name),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for m in &tr.methods {
+                if !seen.insert(m.name.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-TRAIT-003",
+                        m.line,
+                        format!("duplicate method `{}` in trait `{}`", m.name, tr.name),
+                    ));
+                }
+            }
+            traits.insert(tr.name.clone(), tr);
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
         }
-        traits.insert(tr.name.clone(), tr);
     }
 
     // 2. Validate structs
     for st in &program.generics.structs {
-        if st.name.contains("__") || is_reserved_builtin_name(&st.name) {
-            return Err(Diagnostic::new(
-                "E-GEN-001",
-                st.line,
-                format!(
-                    "struct name `{}` is reserved or contains `__` separator",
-                    st.name
-                ),
-            ));
-        }
-        let _ = validate_type_params(&st.type_params, &traits)?;
-        let mut fseen = HashSet::new();
-        for (fname, _, fline) in &st.fields {
-            if !fseen.insert(fname.as_str()) {
+        let item_res: GResult = (|| {
+            if st.name.contains("__") || is_reserved_builtin_name(&st.name) {
                 return Err(Diagnostic::new(
-                    "E-TYPE",
-                    *fline,
-                    format!("duplicate field `{fname}` in struct `{}`", st.name),
-                ));
-            }
-        }
-        structs.insert(st.name.clone(), st);
-    }
-
-    // 2b. Validate enums
-    for en in &program.generics.enums {
-        if en.name.contains("__") || is_reserved_builtin_name(&en.name) {
-            return Err(Diagnostic::new(
-                "E-GEN-001",
-                en.line,
-                format!(
-                    "enum name `{}` is reserved or contains `__` separator",
-                    en.name
-                ),
-            ));
-        }
-        if structs.contains_key(&en.name) || enums.contains_key(&en.name) {
-            return Err(Diagnostic::new(
-                "E-TYPE",
-                en.line,
-                format!("duplicate type definition `{}`", en.name),
-            ));
-        }
-        if en.variants.is_empty() {
-            return Err(Diagnostic::new(
-                "E-TYPE",
-                en.line,
-                format!("enum `{}` must declare at least one variant", en.name),
-            ));
-        }
-        let _ = validate_type_params(&en.type_params, &traits)?;
-        let mut vseen = HashSet::new();
-        for v in &en.variants {
-            if !vseen.insert(v.name.as_str()) {
-                return Err(Diagnostic::new(
-                    "E-TYPE",
-                    v.line,
-                    format!("duplicate variant `{}` in enum `{}`", v.name, en.name),
-                ));
-            }
-            if let GVariantKind::Struct(fields) = &v.kind {
-                let mut fseen = HashSet::new();
-                for (fname, _, fline) in fields {
-                    if !fseen.insert(fname.as_str()) {
-                        return Err(Diagnostic::new(
-                            "E-TYPE",
-                            *fline,
-                            format!(
-                                "duplicate field `{fname}` in variant `{}::{}`",
-                                en.name, v.name
-                            ),
-                        ));
-                    }
-                }
-            }
-        }
-        enums.insert(en.name.clone(), en);
-    }
-
-    // Validate field types (reject `Self` and borrowed `&str` in struct & enum fields)
-    for st in &program.generics.structs {
-        let tp_set: HashSet<&str> = st.type_params.iter().map(|p| p.name.as_str()).collect();
-        for (_, fty, fline) in &st.fields {
-            validate_gtype(fty, *fline, &structs, &enums, &tp_set, false)?;
-            if fty.contains_str() {
-                return Err(Diagnostic::new(
-                    "E-TYPE",
-                    *fline,
+                    "E-GEN-001",
+                    st.line,
                     format!(
-                        "struct `{}` cannot store borrowed `&str` without a lifetime parameter",
+                        "struct name `{}` is reserved or contains `__` separator",
                         st.name
                     ),
                 ));
             }
+            let _ = validate_type_params(&st.type_params, &traits)?;
+            let mut fseen = HashSet::new();
+            for (fname, _, fline) in &st.fields {
+                if !fseen.insert(fname.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        *fline,
+                        format!("duplicate field `{fname}` in struct `{}`", st.name),
+                    ));
+                }
+            }
+            structs.insert(st.name.clone(), st);
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
         }
     }
+
+    // 2b. Validate enums
     for en in &program.generics.enums {
-        let tp_set: HashSet<&str> = en.type_params.iter().map(|p| p.name.as_str()).collect();
-        for v in &en.variants {
-            match &v.kind {
-                GVariantKind::Unit => {}
-                GVariantKind::Tuple(tys) => {
-                    for fty in tys {
-                        validate_gtype(fty, v.line, &structs, &enums, &tp_set, false)?;
-                        if fty.contains_str() {
-                            return Err(Diagnostic::new(
-                                "E-TYPE",
-                                v.line,
-                                format!(
-                                    "enum `{}` cannot store borrowed `&str` without a lifetime parameter",
-                                    en.name
-                                ),
-                            ));
-                        }
-                    }
+        let item_res: GResult = (|| {
+            if en.name.contains("__") || is_reserved_builtin_name(&en.name) {
+                return Err(Diagnostic::new(
+                    "E-GEN-001",
+                    en.line,
+                    format!(
+                        "enum name `{}` is reserved or contains `__` separator",
+                        en.name
+                    ),
+                ));
+            }
+            if structs.contains_key(&en.name) || enums.contains_key(&en.name) {
+                return Err(Diagnostic::new(
+                    "E-TYPE",
+                    en.line,
+                    format!("duplicate type definition `{}`", en.name),
+                ));
+            }
+            if en.variants.is_empty() {
+                return Err(Diagnostic::new(
+                    "E-TYPE",
+                    en.line,
+                    format!("enum `{}` must declare at least one variant", en.name),
+                ));
+            }
+            let _ = validate_type_params(&en.type_params, &traits)?;
+            let mut vseen = HashSet::new();
+            for v in &en.variants {
+                if !vseen.insert(v.name.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        v.line,
+                        format!("duplicate variant `{}` in enum `{}`", v.name, en.name),
+                    ));
                 }
-                GVariantKind::Struct(fields) => {
-                    for (_, fty, fline) in fields {
-                        validate_gtype(fty, *fline, &structs, &enums, &tp_set, false)?;
-                        if fty.contains_str() {
+                if let GVariantKind::Struct(fields) = &v.kind {
+                    let mut fseen = HashSet::new();
+                    for (fname, _, fline) in fields {
+                        if !fseen.insert(fname.as_str()) {
                             return Err(Diagnostic::new(
                                 "E-TYPE",
                                 *fline,
                                 format!(
-                                    "enum `{}` cannot store borrowed `&str` without a lifetime parameter",
-                                    en.name
+                                    "duplicate field `{fname}` in variant `{}::{}`",
+                                    en.name, v.name
                                 ),
                             ));
                         }
                     }
                 }
+            }
+            enums.insert(en.name.clone(), en);
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
+        }
+    }
+
+    // 2c. Validate refinement type declarations
+    for rf in &program.generics.refinements {
+        let item_res: GResult = (|| {
+            if rf.name.contains("__") || is_reserved_builtin_name(&rf.name) {
+                return Err(Diagnostic::new(
+                    "E-GEN-001",
+                    rf.line,
+                    format!(
+                        "refinement type name `{}` is reserved or contains `__` separator",
+                        rf.name
+                    ),
+                ));
+            }
+            if structs.contains_key(&rf.name)
+                || enums.contains_key(&rf.name)
+                || refinements.contains_key(&rf.name)
+            {
+                return Err(Diagnostic::new(
+                    "E-TYPE",
+                    rf.line,
+                    format!("duplicate type definition `{}`", rf.name),
+                ));
+            }
+            if !is_supported_refinement_base(&rf.base) {
+                return Err(Diagnostic::new(
+                    "E-REFINE-002",
+                    rf.line,
+                    format!(
+                        "unsupported base type `{:?}` for refinement `{}`; supported bases are `u64`, `i32`, `i64`, `bool`, `String`, `Bytes`, and concrete `Vec<T>`",
+                        rf.base, rf.name
+                    ),
+                ));
+            }
+            refinements.insert(rf.name.clone(), rf);
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
+        }
+    }
+
+    // Validate refinement base types (e.g., Vec<Elem> inner types)
+    for rf in &program.generics.refinements {
+        let empty = HashSet::new();
+        if let Err(d) =
+            validate_gtype(&rf.base, rf.line, &structs, &enums, &refinements, &empty, false)
+        {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
+        }
+    }
+
+    // Validate field types (reject `Self` and borrowed `&str` in struct & enum fields)
+    for st in &program.generics.structs {
+        let item_res: GResult = (|| {
+            let tp_set: HashSet<&str> = st.type_params.iter().map(|p| p.name.as_str()).collect();
+            for (_, fty, fline) in &st.fields {
+                validate_gtype(fty, *fline, &structs, &enums, &refinements, &tp_set, false)?;
+                if fty.contains_str() {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        *fline,
+                        format!(
+                            "struct `{}` cannot store borrowed `&str` without a lifetime parameter",
+                            st.name
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
+        }
+    }
+    for en in &program.generics.enums {
+        let item_res: GResult = (|| {
+            let tp_set: HashSet<&str> = en.type_params.iter().map(|p| p.name.as_str()).collect();
+            for v in &en.variants {
+                match &v.kind {
+                    GVariantKind::Unit => {}
+                    GVariantKind::Tuple(tys) => {
+                        for fty in tys {
+                            validate_gtype(fty, v.line, &structs, &enums, &refinements, &tp_set, false)?;
+                            if fty.contains_str() {
+                                return Err(Diagnostic::new(
+                                    "E-TYPE",
+                                    v.line,
+                                    format!(
+                                        "enum `{}` cannot store borrowed `&str` without a lifetime parameter",
+                                        en.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    GVariantKind::Struct(fields) => {
+                        for (_, fty, fline) in fields {
+                            validate_gtype(fty, *fline, &structs, &enums, &refinements, &tp_set, false)?;
+                            if fty.contains_str() {
+                                return Err(Diagnostic::new(
+                                    "E-TYPE",
+                                    *fline,
+                                    format!(
+                                        "enum `{}` cannot store borrowed `&str` without a lifetime parameter",
+                                        en.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
             }
         }
     }
 
     // Validate trait method types (`Self` allowed)
     for tr in &program.generics.traits {
-        let empty = HashSet::new();
-        for m in &tr.methods {
-            for (_, pty) in &m.params {
-                validate_gtype(pty, m.line, &structs, &enums, &empty, true)?;
+        let item_res: GResult = (|| {
+            let empty = HashSet::new();
+            for m in &tr.methods {
+                for (_, pty) in &m.params {
+                    validate_gtype(pty, m.line, &structs, &enums, &refinements, &empty, true)?;
+                }
+                validate_gtype(&m.ret, m.line, &structs, &enums, &refinements, &empty, true)?;
             }
-            validate_gtype(&m.ret, m.line, &structs, &enums, &empty, true)?;
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
         }
     }
 
     // 3. Validate impl blocks & structural coherence
     let mut prev_impls: Vec<&GImplDef> = Vec::new();
     for imp in &program.generics.impls {
-        let Some(tr) = traits.get(&imp.trait_name).copied() else {
-            return Err(Diagnostic::new(
-                "E-TRAIT-003",
-                imp.line,
-                format!("unknown trait `{}`", imp.trait_name),
-            ));
-        };
-        let tp_set = validate_type_params(&imp.type_params, &traits)?;
-        validate_where_preds(&imp.where_preds, &tp_set, &traits)?;
-        validate_gtype(&imp.target, imp.line, &structs, &enums, &tp_set, false)?;
-
-        // Reject unconstrained type parameters on `impl<T> Trait for Target`
-        let mut used_in_target = HashSet::new();
-        imp.target.collect_type_params(&tp_set, &mut used_in_target);
-        for tp in &imp.type_params {
-            if !used_in_target.contains(tp.name.as_str()) {
+        let item_res: GResult = (|| {
+            let Some(tr) = traits.get(&imp.trait_name).copied() else {
                 return Err(Diagnostic::new(
-                    "E-GEN-001",
-                    tp.line,
-                    format!(
-                        "unconstrained type parameter `{}` in `impl {}`",
-                        tp.name, imp.trait_name
-                    ),
-                ));
-            }
-        }
-
-        // Structural coherence check: reject duplicate or overlapping impls
-        for prev in &prev_impls {
-            if prev.trait_name == imp.trait_name && impl_targets_overlap(prev, imp) {
-                return Err(Diagnostic::new(
-                    "E-COH-001",
+                    "E-TRAIT-003",
                     imp.line,
-                    format!(
-                        "conflicting implementation of trait `{}` (previous impl at line {})",
-                        imp.trait_name, prev.line
-                    ),
-                ));
-            }
-        }
-        prev_impls.push(imp);
-
-        if imp.methods.len() != tr.methods.len() {
-            return Err(Diagnostic::new(
-                "E-TRAIT-003",
-                imp.line,
-                format!(
-                    "`impl {}` must implement all {} method(s), found {}",
-                    imp.trait_name,
-                    tr.methods.len(),
-                    imp.methods.len()
-                ),
-            ));
-        }
-        let mut mseen = HashSet::new();
-        for m in &imp.methods {
-            if !mseen.insert(m.name.as_str()) {
-                return Err(Diagnostic::new(
-                    "E-TRAIT-003",
-                    m.line,
-                    format!("duplicate method `{}` in `impl {}`", m.name, imp.trait_name),
-                ));
-            }
-            let Some(sig) = tr.methods.iter().find(|s| s.name == m.name) else {
-                return Err(Diagnostic::new(
-                    "E-TRAIT-003",
-                    m.line,
-                    format!(
-                        "method `{}` is not part of trait `{}`",
-                        m.name, imp.trait_name
-                    ),
+                    format!("unknown trait `{}`", imp.trait_name),
                 ));
             };
-            let empty_map = HashMap::new();
-            let expected_ret = sig.ret.substitute(&empty_map, Some(&imp.target));
-            let actual_ret = m.ret.substitute(&empty_map, Some(&imp.target));
-            let params_ok = m.params.len() == sig.params.len()
-                && m.params.iter().zip(&sig.params).all(|((_, a), (_, b))| {
-                    a.substitute(&empty_map, Some(&imp.target))
-                        == b.substitute(&empty_map, Some(&imp.target))
-                });
-            if m.self_mode != sig.self_mode || !params_ok || actual_ret != expected_ret {
+            let tp_set = validate_type_params(&imp.type_params, &traits)?;
+            validate_where_preds(&imp.where_preds, &tp_set, &traits)?;
+            validate_gtype(
+                &imp.target,
+                imp.line,
+                &structs,
+                &enums,
+                &refinements,
+                &tp_set,
+                false,
+            )?;
+
+            // Reject unconstrained type parameters on `impl<T> Trait for Target`
+            let mut used_in_target = HashSet::new();
+            imp.target.collect_type_params(&tp_set, &mut used_in_target);
+            for tp in &imp.type_params {
+                if !used_in_target.contains(tp.name.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-GEN-001",
+                        tp.line,
+                        format!(
+                            "unconstrained type parameter `{}` in `impl {}`",
+                            tp.name, imp.trait_name
+                        ),
+                    ));
+                }
+            }
+
+            // Structural coherence check: reject duplicate or overlapping impls
+            for prev in &prev_impls {
+                if prev.trait_name == imp.trait_name && impl_targets_overlap(prev, imp) {
+                    return Err(Diagnostic::new(
+                        "E-COH-001",
+                        imp.line,
+                        format!(
+                            "conflicting implementation of trait `{}` (previous impl at line {})",
+                            imp.trait_name, prev.line
+                        ),
+                    ));
+                }
+            }
+            prev_impls.push(imp);
+
+            if imp.methods.len() != tr.methods.len() {
                 return Err(Diagnostic::new(
                     "E-TRAIT-003",
-                    m.line,
+                    imp.line,
                     format!(
-                        "method `{}` signature does not match trait `{}`",
-                        m.name, imp.trait_name
+                        "`impl {}` must implement all {} method(s), found {}",
+                        imp.trait_name,
+                        tr.methods.len(),
+                        imp.methods.len()
                     ),
                 ));
+            }
+            let mut mseen = HashSet::new();
+            for m in &imp.methods {
+                if !mseen.insert(m.name.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-TRAIT-003",
+                        m.line,
+                        format!("duplicate method `{}` in `impl {}`", m.name, imp.trait_name),
+                    ));
+                }
+                let Some(sig) = tr.methods.iter().find(|s| s.name == m.name) else {
+                    return Err(Diagnostic::new(
+                        "E-TRAIT-003",
+                        m.line,
+                        format!(
+                            "method `{}` is not part of trait `{}`",
+                            m.name, imp.trait_name
+                        ),
+                    ));
+                };
+                let empty_map = HashMap::new();
+                let expected_ret = sig.ret.substitute(&empty_map, Some(&imp.target));
+                let actual_ret = m.ret.substitute(&empty_map, Some(&imp.target));
+                let params_ok = m.params.len() == sig.params.len()
+                    && m.params.iter().zip(&sig.params).all(|((_, a), (_, b))| {
+                        a.substitute(&empty_map, Some(&imp.target))
+                            == b.substitute(&empty_map, Some(&imp.target))
+                    });
+                if m.self_mode != sig.self_mode || !params_ok || actual_ret != expected_ret {
+                    return Err(Diagnostic::new(
+                        "E-TRAIT-003",
+                        m.line,
+                        format!(
+                            "method `{}` signature does not match trait `{}`",
+                            m.name, imp.trait_name
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
             }
         }
     }
 
     // 4. Validate function signatures
     for f in &program.generics.functions {
-        if f.name.contains("__") || is_reserved_builtin_name(&f.name) {
-            return Err(Diagnostic::new(
-                "E-GEN-001",
-                f.line,
-                format!(
-                    "function name `{}` is reserved or contains `__` separator",
-                    f.name
-                ),
-            ));
-        }
-        let tp_set = validate_type_params(&f.type_params, &traits)?;
-        validate_where_preds(&f.where_preds, &tp_set, &traits)?;
-        let mut pseen = HashSet::new();
-        for p in &f.params {
-            check_not_compiler_temp(&p.name, p.line)?;
-            if !pseen.insert(p.name.as_str()) {
+        let item_res: GResult = (|| {
+            if f.name.contains("__") || is_reserved_builtin_name(&f.name) {
                 return Err(Diagnostic::new(
-                    "E-TYPE",
-                    p.line,
-                    format!("duplicate parameter `{}` in `{}`", p.name, f.name),
+                    "E-GEN-001",
+                    f.line,
+                    format!(
+                        "function name `{}` is reserved or contains `__` separator",
+                        f.name
+                    ),
                 ));
             }
-            validate_gtype(&p.ty, p.line, &structs, &enums, &tp_set, false)?;
+            let tp_set = validate_type_params(&f.type_params, &traits)?;
+            validate_where_preds(&f.where_preds, &tp_set, &traits)?;
+            let mut pseen = HashSet::new();
+            for p in &f.params {
+                check_not_compiler_temp(&p.name, p.line)?;
+                if !pseen.insert(p.name.as_str()) {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        p.line,
+                        format!("duplicate parameter `{}` in `{}`", p.name, f.name),
+                    ));
+                }
+                validate_gtype(&p.ty, p.line, &structs, &enums, &refinements, &tp_set, false)?;
+            }
+            validate_gtype(&f.ret, f.line, &structs, &enums, &refinements, &tp_set, false)?;
+            if f.ret.contains_str() && f.ret != GType::Str {
+                return Err(Diagnostic::new(
+                    "E-TYPE",
+                    f.line,
+                    format!(
+                        "function `{}` cannot return borrowed `&str` inside a collection or compound type without a lifetime parameter",
+                        f.name
+                    ),
+                ));
+            }
+            fns.insert(f.name.clone(), f);
+            Ok(())
+        })();
+        if let Err(d) = item_res {
+            decl_errors.push(d);
+            if decl_errors.len() == crate::MAX_ERRORS {
+                return;
+            }
         }
-        validate_gtype(&f.ret, f.line, &structs, &enums, &tp_set, false)?;
-        if f.ret.contains_str() && f.ret != GType::Str {
-            return Err(Diagnostic::new(
-                "E-TYPE",
-                f.line,
-                format!(
-                    "function `{}` cannot return borrowed `&str` inside a collection or compound type without a lifetime parameter",
-                    f.name
-                ),
-            ));
-        }
-        fns.insert(f.name.clone(), f);
     }
 
-    // 5. Type-check all impl bodies & function bodies against declared bounds (pre-monomorphization)
+    if !decl_errors.is_empty() {
+        return;
+    }
+
+    // 5. Type-check all refinements, impl bodies & function bodies against declared bounds (pre-monomorphization)
     let mut engine = Engine {
         traits,
+        refinements,
         structs,
         enums,
         impls: &program.generics.impls,
         fns,
         struct_field_vis: &program.generics.struct_field_vis,
         fn_owner_mod: &program.generics.fn_owner_mod,
+        cap_spans: &program.generics.cap_spans,
+        source_text: &program.generics.source_text,
+        stub_only_before_line: program.generics.stub_only_before_line,
+        errors: std::cell::RefCell::new(Vec::new()),
         mono: MonoPlan::default(),
         seen_structs: HashSet::new(),
         visiting_structs: HashSet::new(),
@@ -367,57 +525,120 @@ pub(super) fn verify(program: &mut Program) -> GResult {
         current_ret_ty: GType::Unit,
     };
 
+    for rf in &program.generics.refinements {
+        if engine.at_error_limit() {
+            break;
+        }
+        if let Err(d) = engine.check_refinement_pred(rf) {
+            engine.record_err(d);
+        }
+    }
+
     for imp in &program.generics.impls {
-        engine.check_impl_body(imp)?;
+        if engine.at_error_limit() {
+            break;
+        }
+        if imp.line < engine.stub_only_before_line && imp.type_params.is_empty() {
+            continue;
+        }
+        if let Err(d) = engine.check_impl_body(imp) {
+            engine.record_err(d);
+        }
     }
     for f in &program.generics.functions {
-        engine.check_fn_body(f)?;
+        if engine.at_error_limit() {
+            break;
+        }
+        if f.line < engine.stub_only_before_line && f.type_params.is_empty() {
+            continue;
+        }
+        if let Err(d) = engine.check_fn_body(f) {
+            engine.record_err(d);
+        }
+    }
+    for t in &program.generics.tests {
+        if engine.at_error_limit() {
+            break;
+        }
+        if let Err(d) = engine.check_test_body(t) {
+            engine.record_err(d);
+        }
+    }
+    for b in &program.generics.benches {
+        if engine.at_error_limit() {
+            break;
+        }
+        if let Err(d) = engine.check_bench_body(b) {
+            engine.record_err(d);
+        }
+    }
+
+    let mut body_errs = engine.errors.take();
+    decl_errors.append(&mut body_errs);
+    if !decl_errors.is_empty() {
+        return;
     }
 
     // 6. Explicit monomorphization from concrete roots (including trait signatures!)
+    let mut mono_errs: Vec<Diagnostic> = Vec::new();
+    let mut push_mono = |r: GResult| {
+        if let Err(d) = r
+            && mono_errs.len() < crate::MAX_ERRORS
+        {
+            mono_errs.push(d);
+        }
+    };
     for tr in &program.generics.traits {
         for m in &tr.methods {
             for (_, pty) in &m.params {
-                engine.ensure_concrete_type(pty, m.line, 0)?;
+                push_mono(engine.ensure_concrete_type(pty, m.line, 0));
             }
-            engine.ensure_concrete_type(&m.ret, m.line, 0)?;
+            push_mono(engine.ensure_concrete_type(&m.ret, m.line, 0));
         }
+    }
+    for rf in &program.generics.refinements {
+        push_mono(engine.monomorphize_refinement(rf));
     }
     for en in &program.generics.enums {
         if en.type_params.is_empty() {
-            engine.ensure_mono_enum(&en.name, &[], en.line, 0)?;
+            push_mono(
+                engine
+                    .ensure_mono_enum(&en.name, &[], en.line, 0)
+                    .map(|_| ()),
+            );
         }
     }
     for st in &program.generics.structs {
         if st.type_params.is_empty() {
-            engine.ensure_mono_struct(&st.name, &[], st.line, 0)?;
+            push_mono(
+                engine
+                    .ensure_mono_struct(&st.name, &[], st.line, 0)
+                    .map(|_| ()),
+            );
         }
     }
     for imp in &program.generics.impls {
         if imp.type_params.is_empty() {
-            engine.ensure_mono_impl(imp, &HashMap::new(), imp.line, 0)?;
+            push_mono(engine.ensure_mono_impl(imp, &HashMap::new(), imp.line, 0));
         }
-    }
-    for t in &program.generics.tests {
-        engine.check_test_body(t)?;
-    }
-    for b in &program.generics.benches {
-        engine.check_bench_body(b)?;
     }
     for f in &program.generics.functions {
         if f.type_params.is_empty() {
-            engine.monomorphize_fn(f, &[], f.line, 0)?;
+            push_mono(engine.monomorphize_fn(f, &[], f.line, 0).map(|_| ()));
         }
     }
     for t in &program.generics.tests {
-        engine.monomorphize_test(t)?;
+        push_mono(engine.monomorphize_test(t));
     }
     for b in &program.generics.benches {
-        engine.monomorphize_bench(b)?;
+        push_mono(engine.monomorphize_bench(b));
+    }
+    if !mono_errs.is_empty() {
+        decl_errors.append(&mut mono_errs);
+        return;
     }
 
     program.generics.mono = engine.mono;
-    Ok(())
 }
 
 /// Structural overlap check between two `impl` targets (renaming type parameters apart).
@@ -496,7 +717,30 @@ fn check_not_compiler_temp(name: &str, line: usize) -> GResult {
     Ok(())
 }
 
-fn is_ord_key(ty: &GType, tp_set: &HashSet<&str>) -> bool {
+fn is_supported_refinement_base(ty: &GType) -> bool {
+    match ty {
+        GType::U64 | GType::I32 | GType::I64 | GType::Bool | GType::String | GType::Bytes => true,
+        GType::Vec(elem) => !elem.contains_str(),
+        _ => false,
+    }
+}
+
+fn is_refinement_base_copy(ty: &GType) -> bool {
+    matches!(ty, GType::U64 | GType::I32 | GType::I64 | GType::Bool)
+}
+
+fn is_refinement_base_ord(ty: &GType) -> bool {
+    matches!(
+        ty,
+        GType::U64 | GType::I32 | GType::I64 | GType::Bool | GType::String | GType::Bytes
+    )
+}
+
+fn is_ord_key(
+    ty: &GType,
+    tp_set: &HashSet<&str>,
+    refinements: &HashMap<String, &GRefinementDef>,
+) -> bool {
     match ty {
         GType::Unit
         | GType::U64
@@ -506,8 +750,16 @@ fn is_ord_key(ty: &GType, tp_set: &HashSet<&str>) -> bool {
         | GType::Str
         | GType::String
         | GType::Bytes => true,
-        GType::Tuple(elems) => elems.iter().all(|e| is_ord_key(e, tp_set)),
+        GType::Tuple(elems) => elems.iter().all(|e| is_ord_key(e, tp_set, refinements)),
         GType::Named { name, args } if args.is_empty() && tp_set.contains(name.as_str()) => true,
+        GType::Named { name, args }
+            if args.is_empty()
+                && refinements
+                    .get(name)
+                    .is_some_and(|rf| is_refinement_base_ord(&rf.base)) =>
+        {
+            true
+        }
         _ => false,
     }
 }
@@ -569,6 +821,7 @@ fn validate_gtype(
     line: usize,
     structs: &HashMap<String, &GStructDef>,
     enums: &HashMap<String, &GEnumDef>,
+    refinements: &HashMap<String, &GRefinementDef>,
     tp_set: &HashSet<&str>,
     allow_self: bool,
 ) -> GResult {
@@ -595,7 +848,7 @@ fn validate_gtype(
             }
         }
         GType::Vec(elem) | GType::Option(elem) => {
-            validate_gtype(elem, line, structs, enums, tp_set, allow_self)
+            validate_gtype(elem, line, structs, enums, refinements, tp_set, allow_self)
         }
         GType::Chan(elem) => {
             if elem.contains_str() {
@@ -605,12 +858,12 @@ fn validate_gtype(
                     "`Chan<T>` cannot hold borrowed `&str`; use `String` instead",
                 ));
             }
-            validate_gtype(elem, line, structs, enums, tp_set, allow_self)
+            validate_gtype(elem, line, structs, enums, refinements, tp_set, allow_self)
         }
         GType::Map(k, v) => {
-            validate_gtype(k, line, structs, enums, tp_set, allow_self)?;
-            validate_gtype(v, line, structs, enums, tp_set, allow_self)?;
-            if !is_ord_key(k, tp_set) {
+            validate_gtype(k, line, structs, enums, refinements, tp_set, allow_self)?;
+            validate_gtype(v, line, structs, enums, refinements, tp_set, allow_self)?;
+            if !is_ord_key(k, tp_set, refinements) {
                 return Err(Diagnostic::new(
                     "E-TYPE",
                     line,
@@ -620,12 +873,12 @@ fn validate_gtype(
             Ok(())
         }
         GType::Result(ok, err) => {
-            validate_gtype(ok, line, structs, enums, tp_set, allow_self)?;
-            validate_gtype(err, line, structs, enums, tp_set, allow_self)
+            validate_gtype(ok, line, structs, enums, refinements, tp_set, allow_self)?;
+            validate_gtype(err, line, structs, enums, refinements, tp_set, allow_self)
         }
         GType::Tuple(elems) => {
             for e in elems {
-                validate_gtype(e, line, structs, enums, tp_set, allow_self)?;
+                validate_gtype(e, line, structs, enums, refinements, tp_set, allow_self)?;
             }
             Ok(())
         }
@@ -636,6 +889,16 @@ fn validate_gtype(
                         "E-GEN-002",
                         line,
                         format!("type parameter `{name}` cannot take type arguments"),
+                    ));
+                }
+                return Ok(());
+            }
+            if refinements.contains_key(name) {
+                if !args.is_empty() {
+                    return Err(Diagnostic::new(
+                        "E-GEN-002",
+                        line,
+                        format!("refinement type `{name}` does not take type arguments"),
                     ));
                 }
                 return Ok(());
@@ -653,7 +916,7 @@ fn validate_gtype(
                     ));
                 }
                 for a in args {
-                    validate_gtype(a, line, structs, enums, tp_set, allow_self)?;
+                    validate_gtype(a, line, structs, enums, refinements, tp_set, allow_self)?;
                 }
                 return Ok(());
             }
@@ -670,7 +933,7 @@ fn validate_gtype(
                     ));
                 }
                 for a in args {
-                    validate_gtype(a, line, structs, enums, tp_set, allow_self)?;
+                    validate_gtype(a, line, structs, enums, refinements, tp_set, allow_self)?;
                 }
                 return Ok(());
             }
@@ -705,6 +968,7 @@ fn merge_bounds(
 struct LocalVar {
     ty: GType,
     mutable: bool,
+    decl_line: usize,
 }
 
 struct ScopeEnv {
@@ -736,6 +1000,23 @@ impl ScopeEnv {
         }
         None
     }
+    fn all_names(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for s in self.scopes.iter().rev() {
+            for k in s.keys() {
+                if !names.contains(&k.as_str()) {
+                    names.push(k.as_str());
+                }
+            }
+        }
+        names
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PureExprKind {
+    Refinement,
+    Contract,
 }
 
 #[derive(Clone)]
@@ -750,16 +1031,22 @@ struct CheckCtx {
     scope_depth: usize,
     in_spawn: bool,
     in_defer: bool,
+    pure_expr: Option<PureExprKind>,
 }
 
 struct Engine<'a> {
     traits: HashMap<String, &'a GTraitDef>,
+    refinements: HashMap<String, &'a GRefinementDef>,
     structs: HashMap<String, &'a GStructDef>,
     enums: HashMap<String, &'a GEnumDef>,
     impls: &'a [GImplDef],
     fns: HashMap<String, &'a GFnDef>,
     struct_field_vis: &'a HashMap<String, (String, HashMap<String, bool>)>,
     fn_owner_mod: &'a HashMap<String, String>,
+    cap_spans: &'a [CapLineSpan],
+    source_text: &'a str,
+    stub_only_before_line: usize,
+    errors: std::cell::RefCell<Vec<Diagnostic>>,
     mono: MonoPlan,
     /// Structural cache keys to guarantee zero mangling collisions!
     seen_structs: HashSet<(String, Vec<GType>)>,
@@ -772,6 +1059,426 @@ struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    fn span_for_line(&self, line: usize) -> Option<&'a CapLineSpan> {
+        self.cap_spans
+            .iter()
+            .find(|s| line >= s.start_line && line <= s.end_line)
+    }
+
+    fn impl_visible_from(&self, imp: &GImplDef, call_line: usize) -> bool {
+        let Some(caller_span) = self.span_for_line(call_line) else {
+            return true;
+        };
+        let Some(allowed_pkgs) = &caller_span.visible_pkgs else {
+            return true;
+        };
+        let Some(imp_span) = self.span_for_line(imp.line) else {
+            return true;
+        };
+        allowed_pkgs.contains(&imp_span.pkg_name)
+    }
+
+    fn record_err(&self, d: Diagnostic) {
+        let mut errs = self.errors.borrow_mut();
+        if errs.len() < crate::MAX_ERRORS {
+            errs.push(d);
+        }
+    }
+
+    fn at_error_limit(&self) -> bool {
+        self.errors.borrow().len() >= crate::MAX_ERRORS
+    }
+
+    fn attach_ident_span(&self, d: Diagnostic, ident: &str) -> Diagnostic {
+        if let Some(((col, end_col), _)) =
+            crate::diag::find_ident_on_line(self.source_text, d.line, ident)
+        {
+            d.with_col_span(col, end_col)
+        } else {
+            d
+        }
+    }
+
+    fn diag_undefined_var(&self, line: usize, name: &str, env: &ScopeEnv) -> Diagnostic {
+        let mut d = Diagnostic::new("E-TYPE", line, format!("undefined variable `{name}`"));
+        let span_info = crate::diag::find_ident_on_line(self.source_text, line, name);
+        if let Some(((col, end_col), _)) = span_info {
+            d = d.with_col_span(col, end_col);
+        }
+        if let Some(cand) = crate::diag::suggest_similar_name(name, env.all_names()) {
+            d = d.with_help(format!("did you mean `{cand}`?"));
+            if let Some(((col, end_col), true)) = span_info {
+                d = d.with_fix(crate::TextEdit {
+                    line,
+                    col,
+                    end_line: line,
+                    end_col,
+                    replacement: cand.clone(),
+                    description: format!("replace `{name}` with `{cand}`"),
+                });
+            }
+        }
+        d
+    }
+
+    fn diag_unknown_fn(&self, line: usize, callee: &str) -> Diagnostic {
+        let mut d = Diagnostic::new("E-TYPE", line, format!("unknown function `{callee}`"));
+        let span_info = crate::diag::find_ident_on_line(self.source_text, line, callee);
+        if let Some(((col, end_col), _)) = span_info {
+            d = d.with_col_span(col, end_col);
+        }
+        let visible = self
+            .span_for_line(line)
+            .and_then(|s| s.visible_fns.as_ref());
+        let candidates = self
+            .fns
+            .keys()
+            .map(String::as_str)
+            .filter(|k| visible.is_none_or(|v| v.contains(*k)));
+        if let Some(cand) = crate::diag::suggest_similar_name(callee, candidates) {
+            d = d.with_help(format!("did you mean `{cand}`?"));
+            if let Some(((col, end_col), true)) = span_info {
+                d = d.with_fix(crate::TextEdit {
+                    line,
+                    col,
+                    end_line: line,
+                    end_col,
+                    replacement: cand.clone(),
+                    description: format!("replace `{callee}` with `{cand}`"),
+                });
+            }
+        }
+        d
+    }
+
+    fn diag_unknown_field(
+        &self,
+        line: usize,
+        ty_name: &str,
+        field: &str,
+        known: &[&str],
+    ) -> Diagnostic {
+        let mut d = Diagnostic::new(
+            "E-TYPE",
+            line,
+            format!("unknown field `{field}` on `{ty_name}`"),
+        );
+        let span_info = crate::diag::find_ident_on_line(self.source_text, line, field);
+        if let Some(((col, end_col), _)) = span_info {
+            d = d.with_col_span(col, end_col);
+        }
+        if let Some(cand) = crate::diag::suggest_similar_name(field, known.iter().copied()) {
+            d = d.with_help(format!("did you mean `{cand}`?"));
+            if let Some(((col, end_col), true)) = span_info {
+                d = d.with_fix(crate::TextEdit {
+                    line,
+                    col,
+                    end_line: line,
+                    end_col,
+                    replacement: cand.clone(),
+                    description: format!("replace field `{field}` with `{cand}`"),
+                });
+            }
+        }
+        d
+    }
+
+    fn diag_immutable_var(
+        &self,
+        line: usize,
+        name: &str,
+        decl_line: usize,
+        msg: String,
+    ) -> Diagnostic {
+        let mut d = self.attach_ident_span(Diagnostic::new("E-CAPTURE-001", line, msg), name);
+        if decl_line > 0 {
+            d = d.with_help(format!("declare `{name}` as mutable with `let mut {name}`"));
+            if let Some(fix) = crate::diag::find_let_decl_fix(self.source_text, decl_line, name) {
+                d = d.with_fix(fix);
+            }
+        }
+        d
+    }
+
+    fn check_capability(&self, line: usize, cap: Capability, op: &str) -> GResult {
+        if let Some(span) = self.span_for_line(line)
+            && let Some(allowed) = &span.allowed_caps
+            && !allowed.contains(&cap)
+        {
+            let mut d = Diagnostic::new(
+                "E-CAP-001",
+                line,
+                format!(
+                    "operation `{op}` requires capability `{cap}`, which is not permitted by package `{}` (caps = [{}])",
+                    span.pkg_name,
+                    format_caps(allowed),
+                ),
+            )
+            .with_help(format!(
+                "add \"{cap}\" to `caps = [...]` in blazar.toml, or refactor to a pure alternative"
+            ));
+            let token_hint = op.split_whitespace().last().unwrap_or(op);
+            if let Some((col, end_col)) =
+                crate::diag::find_token_on_line(self.source_text, line, token_hint)
+            {
+                d = d.with_col_span(col, end_col);
+            }
+            return Err(d);
+        }
+        Ok(())
+    }
+
+    fn check_refinement_pred(&self, rf: &GRefinementDef) -> GResult {
+        let ctx = CheckCtx {
+            bounds: HashMap::new(),
+            tp_names: HashSet::new(),
+            self_ty: Some(rf.base.clone()),
+            self_mode: Some(SelfMode::Ref),
+            ret_ty: GType::Bool,
+            current_mod: None,
+            loop_depth: 0,
+            scope_depth: 0,
+            in_spawn: false,
+            in_defer: false,
+            pure_expr: Some(PureExprKind::Refinement),
+        };
+        let mut env = ScopeEnv::new();
+        let ty = self.check_expr_expected(&rf.predicate, Some(&GType::Bool), &mut env, &ctx)?;
+        if ty != GType::Bool {
+            return Err(Diagnostic::new(
+                "E-REFINE-002",
+                rf.line,
+                format!(
+                    "refinement `{}` predicate must evaluate to `bool`, found `{ty:?}`",
+                    rf.name
+                ),
+            ));
+        }
+        self.check_expr_purity(
+            &rf.predicate,
+            PureExprKind::Refinement,
+            rf.line,
+            &mut HashSet::new(),
+        )?;
+        Ok(())
+    }
+
+    fn monomorphize_refinement(&mut self, rf: &GRefinementDef) -> GResult {
+        let empty_subst = HashMap::new();
+        let empty_bounds = HashMap::new();
+        let mut env = ScopeEnv::new();
+        let mut orig_env = ScopeEnv::new();
+        self.ensure_concrete_type(&rf.base, rf.line, 0)?;
+        let (mpred, _, _) = self.mono_expr_expected(
+            &rf.predicate,
+            Some(&GType::Bool),
+            &empty_subst,
+            Some(&rf.base),
+            Some(&rf.base),
+            &empty_bounds,
+            &mut env,
+            &mut orig_env,
+            0,
+        )?;
+        self.check_expr_purity(
+            &mpred,
+            PureExprKind::Refinement,
+            rf.line,
+            &mut HashSet::new(),
+        )?;
+        self.mono.refinements.push(MonoRefinement {
+            public: rf.public || !self.traits.is_empty(),
+            mangled_name: rf.name.clone(),
+            base: rf.base.clone(),
+            predicate: mpred,
+            pred_text: rf.pred_text.clone(),
+        });
+        Ok(())
+    }
+
+    fn check_contracts(
+        &self,
+        fn_name: &str,
+        params: &[(String, GType)],
+        ret_ty: &GType,
+        requires: &[ContractClause],
+        ensures: &[ContractClause],
+        base_ctx: &CheckCtx,
+    ) -> GResult {
+        let mut req_ctx = base_ctx.clone();
+        req_ctx.pure_expr = Some(PureExprKind::Contract);
+        req_ctx.ret_ty = GType::Bool;
+        if req_ctx.self_mode == Some(SelfMode::MutRef) {
+            req_ctx.self_mode = Some(SelfMode::Ref);
+        }
+
+        let mut req_env = ScopeEnv::new();
+        for (pn, pt) in params {
+            req_env.insert(
+                pn.clone(),
+                LocalVar {
+                    ty: pt.clone(),
+                    mutable: false,
+                    decl_line: 0,
+                },
+            );
+        }
+        for clause in requires {
+            let ty =
+                self.check_expr_expected(&clause.expr, Some(&GType::Bool), &mut req_env, &req_ctx)?;
+            if ty != GType::Bool {
+                return Err(Diagnostic::new(
+                    "E-CONTRACT-002",
+                    clause.line,
+                    format!(
+                        "`requires` clause in `{fn_name}` must evaluate to `bool`, found `{ty:?}`"
+                    ),
+                ));
+            }
+            self.check_expr_purity(
+                &clause.expr,
+                PureExprKind::Contract,
+                clause.line,
+                &mut HashSet::new(),
+            )?;
+        }
+
+        if !ensures.is_empty() {
+            if params.iter().any(|(pn, _)| pn == "result") {
+                return Err(Diagnostic::new(
+                    "E-CONTRACT-002",
+                    ensures[0].line,
+                    format!(
+                        "function `{fn_name}` cannot have a parameter named `result` when using `ensures` (reserved for return value)"
+                    ),
+                ));
+            }
+            let mut ens_env = ScopeEnv::new();
+            for (pn, pt) in params {
+                ens_env.insert(
+                    pn.clone(),
+                    LocalVar {
+                        ty: pt.clone(),
+                        mutable: false,
+                        decl_line: 0,
+                    },
+                );
+            }
+            ens_env.insert(
+                "result".to_string(),
+                LocalVar {
+                    ty: ret_ty.clone(),
+                    mutable: false,
+                    decl_line: 0,
+                },
+            );
+            for clause in ensures {
+                let ty = self.check_expr_expected(
+                    &clause.expr,
+                    Some(&GType::Bool),
+                    &mut ens_env,
+                    &req_ctx,
+                )?;
+                if ty != GType::Bool {
+                    return Err(Diagnostic::new(
+                        "E-CONTRACT-002",
+                        clause.line,
+                        format!(
+                            "`ensures` clause in `{fn_name}` must evaluate to `bool`, found `{ty:?}`"
+                        ),
+                    ));
+                }
+                self.check_expr_purity(
+                    &clause.expr,
+                    PureExprKind::Contract,
+                    clause.line,
+                    &mut HashSet::new(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mono_contracts(
+        &mut self,
+        clauses: &[ContractClause],
+        ret_ty: Option<&GType>,
+        orig_ret_ty: Option<&GType>,
+        subst: &HashMap<String, GType>,
+        self_ty: Option<&GType>,
+        orig_self_ty: Option<&GType>,
+        orig_bounds: &HashMap<String, Vec<String>>,
+        env: &mut ScopeEnv,
+        orig_env: &mut ScopeEnv,
+        depth: usize,
+    ) -> GResult<Vec<ContractClause>> {
+        if clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        env.push();
+        orig_env.push();
+        if let (Some(rt), Some(ort)) = (ret_ty, orig_ret_ty) {
+            env.insert(
+                "result".to_string(),
+                LocalVar {
+                    ty: rt.clone(),
+                    mutable: false,
+                    decl_line: 0,
+                },
+            );
+            orig_env.insert(
+                "result".to_string(),
+                LocalVar {
+                    ty: ort.clone(),
+                    mutable: false,
+                    decl_line: 0,
+                },
+            );
+        }
+        let mut out = Vec::with_capacity(clauses.len());
+        for c in clauses {
+            let res = self.mono_expr_expected(
+                &c.expr,
+                Some(&GType::Bool),
+                subst,
+                self_ty,
+                orig_self_ty,
+                orig_bounds,
+                env,
+                orig_env,
+                depth,
+            );
+            match res {
+                Ok((mexpr, _, _)) => {
+                    if let Err(d) = self.check_expr_purity(
+                        &mexpr,
+                        PureExprKind::Contract,
+                        c.line,
+                        &mut HashSet::new(),
+                    ) {
+                        env.pop();
+                        orig_env.pop();
+                        return Err(d);
+                    }
+                    out.push(ContractClause {
+                        expr: mexpr,
+                        text: c.text.clone(),
+                        line: c.line,
+                    });
+                }
+                Err(d) => {
+                    env.pop();
+                    orig_env.pop();
+                    return Err(d);
+                }
+            }
+        }
+        env.pop();
+        orig_env.pop();
+        Ok(out)
+    }
+
     fn check_impl_body(&self, imp: &GImplDef) -> GResult {
         let bounds = merge_bounds(&imp.type_params, &imp.where_preds);
         let tp_names: HashSet<String> = imp.type_params.iter().map(|p| p.name.clone()).collect();
@@ -794,22 +1501,35 @@ impl<'a> Engine<'a> {
                 scope_depth: 0,
                 in_spawn: false,
                 in_defer: false,
+                pure_expr: None,
             };
             let mut env = ScopeEnv::new();
+            let mut contract_params = Vec::with_capacity(m.params.len());
             for (pn, pt) in &m.params {
                 check_not_compiler_temp(pn, m.line)?;
+                let sub_pt = pt.substitute(&empty, Some(&imp.target));
+                contract_params.push((pn.clone(), sub_pt.clone()));
                 env.insert(
                     pn.clone(),
                     LocalVar {
-                        ty: pt.substitute(&empty, Some(&imp.target)),
+                        ty: sub_pt,
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
             }
+            self.check_contracts(
+                &m.name,
+                &contract_params,
+                &ret_ty,
+                &m.requires,
+                &m.ensures,
+                &ctx,
+            )?;
             let tail_ty = self.check_block(&m.body, &mut env, &ctx, true, Some(&ret_ty))?;
             if let Some(tail) = &m.body.tail {
                 if !gexpr_always_returns(tail) && tail_ty != ret_ty {
-                    return Err(Diagnostic::new(
+                    self.record_err(Diagnostic::new(
                         "E-TYPE",
                         m.line,
                         format!(
@@ -819,7 +1539,7 @@ impl<'a> Engine<'a> {
                     ));
                 }
             } else if ret_ty != GType::Unit && !gblock_always_returns(&m.body) {
-                return Err(Diagnostic::new(
+                self.record_err(Diagnostic::new(
                     "E-TYPE",
                     m.line,
                     format!("method `{}` must return `{ret_ty:?}`", m.name),
@@ -841,6 +1561,7 @@ impl<'a> Engine<'a> {
             scope_depth: 0,
             in_spawn: false,
             in_defer: false,
+            pure_expr: None,
         };
         let mut env = ScopeEnv::new();
         let bty = self.check_block(&t.body, &mut env, &ctx, false, Some(&GType::Unit))?;
@@ -889,6 +1610,7 @@ impl<'a> Engine<'a> {
             scope_depth: 0,
             in_spawn: false,
             in_defer: false,
+            pure_expr: None,
         };
         let mut env = ScopeEnv::new();
         let _ = self.check_block(&b.body, &mut env, &ctx, false, None)?;
@@ -918,7 +1640,73 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    fn check_asm_fn_contract(&self, f: &GFnDef) -> GResult {
+        let Some(spec) = &f.asm_kernel else {
+            return Ok(());
+        };
+        if !f.type_params.is_empty() || !f.where_preds.is_empty() {
+            return Err(Diagnostic::new(
+                "E-ASM-004",
+                spec.line,
+                format!(
+                    "`asm fn {}` cannot have generic type parameters or `where` clauses",
+                    f.name
+                ),
+            ));
+        }
+        crate::singularity::validate_kernel_spec_syntax(&spec.spec)
+            .map_err(|msg| Diagnostic::new("E-ASM-001", spec.line, msg))?;
+        let Some(contract) = crate::singularity::lookup_kernel(&spec.spec) else {
+            let known = crate::singularity::audited_kernel_ids().join(", ");
+            return Err(Diagnostic::new(
+                "E-ASM-002",
+                spec.line,
+                format!(
+                    "unknown or unaudited Singularity kernel `{}` in `asm fn {}` (audited kernels: {known})",
+                    spec.spec, f.name
+                ),
+            ));
+        };
+        if f.params.iter().any(|p| p.mutable) {
+            return Err(Diagnostic::new(
+                "E-ASM-003",
+                f.line,
+                format!(
+                    "`asm fn {}` parameters must be immutable to preserve pure kernel contract `{}`",
+                    f.name, contract.id
+                ),
+            ));
+        }
+        let expected_params = contract.expected_params();
+        let actual_params: Vec<GType> = f.params.iter().map(|p| p.ty.clone()).collect();
+        let expected_ret = contract.expected_ret();
+        if actual_params != expected_params || f.ret != expected_ret {
+            return Err(Diagnostic::new(
+                "E-ASM-003",
+                f.line,
+                format!(
+                    "`asm fn {}` signature does not match Singularity kernel `{}`: expected `{}`",
+                    f.name,
+                    contract.id,
+                    contract.signature_display()
+                ),
+            ));
+        }
+        if f.body.stmts.is_empty() && f.body.tail.is_none() {
+            return Err(Diagnostic::new(
+                "E-ASM-005",
+                f.line,
+                format!(
+                    "`asm fn {}` must provide a non-empty safe Blazar fallback body for `--fast` and `BARYON_BLAZAR_ASM=0`",
+                    f.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_fn_body(&self, f: &GFnDef) -> GResult {
+        self.check_asm_fn_contract(f)?;
         let bounds = merge_bounds(&f.type_params, &f.where_preds);
         let tp_names: HashSet<String> = f.type_params.iter().map(|p| p.name.clone()).collect();
         let ctx = CheckCtx {
@@ -932,17 +1720,29 @@ impl<'a> Engine<'a> {
             scope_depth: 0,
             in_spawn: false,
             in_defer: false,
+            pure_expr: None,
         };
         let mut env = ScopeEnv::new();
+        let mut contract_params = Vec::with_capacity(f.params.len());
         for p in &f.params {
+            contract_params.push((p.name.clone(), p.ty.clone()));
             env.insert(
                 p.name.clone(),
                 LocalVar {
                     ty: p.ty.clone(),
                     mutable: p.mutable,
+                    decl_line: 0,
                 },
             );
         }
+        self.check_contracts(
+            &f.name,
+            &contract_params,
+            &f.ret,
+            &f.requires,
+            &f.ensures,
+            &ctx,
+        )?;
         let tail_ty = self.check_block(&f.body, &mut env, &ctx, true, Some(&f.ret))?;
         if let Some(tail) = &f.body.tail {
             if !gexpr_always_returns(tail) && tail_ty != f.ret {
@@ -1031,10 +1831,24 @@ impl<'a> Engine<'a> {
             env.push();
         }
         for s in &block.stmts {
-            self.check_stmt(s, env, ctx)?;
+            if let Err(d) = self.check_stmt(s, env, ctx) {
+                self.record_err(d);
+                if self.at_error_limit() {
+                    if !is_root {
+                        env.pop();
+                    }
+                    return Ok(GType::Unit);
+                }
+            }
         }
         let ty = if let Some(t) = &block.tail {
-            self.check_expr_expected(t, expected, env, ctx)?
+            match self.check_expr_expected(t, expected, env, ctx) {
+                Ok(t_ty) => t_ty,
+                Err(d) => {
+                    self.record_err(d);
+                    expected.cloned().unwrap_or(GType::Unit)
+                }
+            }
         } else {
             GType::Unit
         };
@@ -1059,20 +1873,29 @@ impl<'a> Engine<'a> {
                         ann,
                         stmt.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
                     let ann = ann.substitute(&HashMap::new(), ctx.self_ty.as_ref());
-                    let init_ty = self.check_expr_expected(init, Some(&ann), env, ctx)?;
-                    if ann != init_ty {
-                        return Err(Diagnostic::new(
-                            "E-TYPE",
-                            stmt.line,
-                            format!(
-                                "type mismatch in `let {name}`: expected `{ann:?}`, found `{init_ty:?}`"
-                            ),
-                        ));
+                    match self.check_expr_expected(init, Some(&ann), env, ctx) {
+                        Ok(init_ty) => {
+                            if ann != init_ty {
+                                self.record_err(self.attach_ident_span(
+                                    Diagnostic::new(
+                                        "E-TYPE",
+                                        stmt.line,
+                                        format!(
+                                            "type mismatch in `let {name}`: expected `{ann:?}`, found `{init_ty:?}`"
+                                        ),
+                                    ),
+                                    name,
+                                ));
+                            }
+                        }
+                        Err(d) => {
+                            self.record_err(d);
+                        }
                     }
                     ann
                 } else {
@@ -1083,6 +1906,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: final_ty,
                         mutable: *mutable,
+                        decl_line: stmt.line,
                     },
                 );
                 Ok(())
@@ -1115,16 +1939,13 @@ impl<'a> Engine<'a> {
                     }
                 } else {
                     let Some(var) = env.get(target).cloned() else {
-                        return Err(Diagnostic::new(
-                            "E-TYPE",
-                            stmt.line,
-                            format!("undefined variable `{target}`"),
-                        ));
+                        return Err(self.diag_undefined_var(stmt.line, target, env));
                     };
                     if !var.mutable {
-                        return Err(Diagnostic::new(
-                            "E-CAPTURE-001",
+                        return Err(self.diag_immutable_var(
                             stmt.line,
+                            target,
+                            var.decl_line,
                             format!("cannot mutate immutable variable `{target}`"),
                         ));
                     }
@@ -1246,6 +2067,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: s,
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 for st in &body.stmts {
@@ -1258,7 +2080,10 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             GStmtKind::While { cond, body } => {
-                let c = self.check_expr(cond, env, ctx)?;
+                // Rust does not allow a jump to an outer loop from a loop condition.
+                let mut cond_ctx = ctx.clone();
+                cond_ctx.loop_depth = 0;
+                let c = self.check_expr(cond, env, &cond_ctx)?;
                 if c != GType::Bool {
                     return Err(Diagnostic::new(
                         "E-TYPE",
@@ -1319,6 +2144,7 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             GStmtKind::Scope(body) => {
+                self.check_capability(stmt.line, Capability::Threads, "scope")?;
                 let mut sctx = ctx.clone();
                 sctx.scope_depth += 1;
                 let bty = self.check_block(body, env, &sctx, false, Some(&GType::Unit))?;
@@ -1332,6 +2158,7 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             GStmtKind::Spawn { body, .. } => {
+                self.check_capability(stmt.line, Capability::Threads, "spawn")?;
                 if ctx.scope_depth == 0 {
                     return Err(Diagnostic::new(
                         "E-CONC-001",
@@ -1361,6 +2188,7 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             GStmtKind::Select { arms } => {
+                self.check_capability(stmt.line, Capability::Threads, "select")?;
                 if arms.is_empty() {
                     return Err(Diagnostic::new(
                         "E-CONC-004",
@@ -1394,6 +2222,7 @@ impl<'a> Engine<'a> {
                                     LocalVar {
                                         ty: GType::Option(elem),
                                         mutable: false,
+                                        decl_line: 0,
                                     },
                                 );
                             }
@@ -1401,6 +2230,7 @@ impl<'a> Engine<'a> {
                             env.pop();
                         }
                         GSelectArm::Timeout { ms, body, line } => {
+                            self.check_capability(*line, Capability::Clock, "select timeout")?;
                             timeout_count += 1;
                             if timeout_count > 1 {
                                 return Err(Diagnostic::new(
@@ -1472,6 +2302,7 @@ impl<'a> Engine<'a> {
                 Ok(())
             }
             GStmtKind::Println(e) => {
+                self.check_capability(stmt.line, Capability::Stdout, "println")?;
                 let _ = self.check_expr(e, env, ctx)?;
                 Ok(())
             }
@@ -1491,9 +2322,10 @@ impl<'a> Engine<'a> {
                 if let Some(v) = env.get(vname)
                     && !v.mutable
                 {
-                    return Err(Diagnostic::new(
-                        "E-CAPTURE-001",
+                    return Err(self.diag_immutable_var(
                         line,
+                        vname,
+                        v.decl_line,
                         format!("cannot mutably borrow immutable variable `{vname}`"),
                     ));
                 }
@@ -1569,11 +2401,8 @@ impl<'a> Engine<'a> {
             .map(|(tp, a)| (tp.name.clone(), a.clone()))
             .collect();
         let Some((_, fty, _)) = st.fields.iter().find(|(n, _, _)| n == field) else {
-            return Err(Diagnostic::new(
-                "E-TYPE",
-                line,
-                format!("unknown field `{field}` on `{name}`"),
-            ));
+            let known: Vec<&str> = st.fields.iter().map(|(n, _, _)| n.as_str()).collect();
+            return Err(self.diag_unknown_field(line, name, field, &known));
         };
         Ok(fty.substitute(&subst, None))
     }
@@ -1612,8 +2441,12 @@ impl<'a> Engine<'a> {
             GExprKind::StdCall { module, func, args } => {
                 self.check_std_call(expr.line, module, func, args, env, ctx)
             }
-            GExprKind::WaitGroupNew => Ok(GType::WaitGroup),
+            GExprKind::WaitGroupNew => {
+                self.check_capability(expr.line, Capability::Threads, "WaitGroup::new")?;
+                Ok(GType::WaitGroup)
+            }
             GExprKind::AtomicU64New(init) => {
+                self.check_capability(expr.line, Capability::Threads, "AtomicU64::new")?;
                 let ity = self.check_expr_expected(init, Some(&GType::U64), env, ctx)?;
                 if ity != GType::U64 {
                     return Err(Diagnostic::new(
@@ -1625,6 +2458,7 @@ impl<'a> Engine<'a> {
                 Ok(GType::AtomicU64)
             }
             GExprKind::ChanNew(opt_t, cap) => {
+                self.check_capability(expr.line, Capability::Threads, "Chan::new")?;
                 let cty = self.check_expr_expected(cap, Some(&GType::U64), env, ctx)?;
                 if cty != GType::U64 {
                     return Err(Diagnostic::new(
@@ -1639,7 +2473,7 @@ impl<'a> Engine<'a> {
                         t,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
@@ -1681,7 +2515,7 @@ impl<'a> Engine<'a> {
                         t,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
@@ -1712,7 +2546,7 @@ impl<'a> Engine<'a> {
                         t,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
@@ -1735,7 +2569,7 @@ impl<'a> Engine<'a> {
                         kt,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
@@ -1743,11 +2577,11 @@ impl<'a> Engine<'a> {
                         vt,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
-                    if !is_ord_key(kt, &tp_refs) {
+                    if !is_ord_key(kt, &tp_refs, &self.refinements) {
                         return Err(Diagnostic::new(
                             "E-TYPE",
                             expr.line,
@@ -1759,7 +2593,7 @@ impl<'a> Engine<'a> {
                         vt.substitute(&HashMap::new(), ctx.self_ty.as_ref()),
                     )
                 } else if let Some(GType::Map(k, v)) = expected {
-                    if !is_ord_key(k, &tp_refs) {
+                    if !is_ord_key(k, &tp_refs, &self.refinements) {
                         return Err(Diagnostic::new(
                             "E-TYPE",
                             expr.line,
@@ -1791,7 +2625,7 @@ impl<'a> Engine<'a> {
                         t,
                         expr.line,
                         &self.structs,
-                        &self.enums,
+                        &self.enums, &self.refinements,
                         &tp_refs,
                         ctx.self_ty.is_some(),
                     )?;
@@ -1832,9 +2666,10 @@ impl<'a> Engine<'a> {
             GExprKind::SelfVal => ctx.self_ty.clone().ok_or_else(|| {
                 Diagnostic::new("E-TYPE", expr.line, "`self` used outside impl method")
             }),
-            GExprKind::Var(name) => env.get(name).map(|v| v.ty.clone()).ok_or_else(|| {
-                Diagnostic::new("E-TYPE", expr.line, format!("undefined variable `{name}`"))
-            }),
+            GExprKind::Var(name) => env
+                .get(name)
+                .map(|v| v.ty.clone())
+                .ok_or_else(|| self.diag_undefined_var(expr.line, name, env)),
             GExprKind::FieldAccess { base, field } => {
                 let bty = self.check_expr(base, env, ctx)?;
                 self.check_field_access_vis(&bty, field, ctx, expr.line)?;
@@ -1872,7 +2707,7 @@ impl<'a> Engine<'a> {
                     target,
                     expr.line,
                     &self.structs,
-                    &self.enums,
+                    &self.enums, &self.refinements,
                     &tp_refs,
                     ctx.self_ty.is_some(),
                 )?;
@@ -1902,7 +2737,21 @@ impl<'a> Engine<'a> {
                     }
                     Ok(GType::Bool)
                 }
-                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => {
+                    if matches!(op, BinOp::Div | BinOp::Rem) && is_zero_literal(right) {
+                        return Err(Diagnostic::new(
+                            "E-ARITH-001",
+                            right.line,
+                            "division by a literal zero always fails; use `checked_div` or `checked_rem` if the divisor can be zero",
+                        ));
+                    }
                     let exp_int = expected.filter(|t| t.is_int());
                     let (l, r) = if exp_int.is_some() {
                         let l = self.check_expr_expected(left, exp_int, env, ctx)?;
@@ -1931,6 +2780,14 @@ impl<'a> Engine<'a> {
                             "arithmetic operators require integer operands",
                         ));
                     }
+                    let width = if l == GType::I32 { 32 } else { 64 };
+                    if matches!(op, BinOp::Shl | BinOp::Shr) && is_bad_shift(right, width) {
+                        return Err(Diagnostic::new(
+                            "E-ARITH-002",
+                            right.line,
+                            format!("shift amount must be from 0 to {}", width - 1),
+                        ));
+                    }
                     Ok(l)
                 }
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -1950,11 +2807,20 @@ impl<'a> Engine<'a> {
                             "binary operator operands must have matching types",
                         ));
                     }
-                    if !l.is_int() {
+                    let is_ord_refinement = matches!(
+                        &l,
+                        GType::Named { name, args }
+                            if args.is_empty()
+                                && self
+                                    .refinements
+                                    .get(name)
+                                    .is_some_and(|rf| is_refinement_base_ord(&rf.base))
+                    );
+                    if !l.is_int() && !is_ord_refinement {
                         return Err(Diagnostic::new(
                             "E-TYPE",
                             expr.line,
-                            "ordering comparison requires integer operands",
+                            "ordering comparison requires integer or ordered refinement operands",
                         ));
                     }
                     Ok(GType::Bool)
@@ -1980,12 +2846,125 @@ impl<'a> Engine<'a> {
                 }
             },
             GExprKind::Block(blk) => self.check_block(blk, env, ctx, false, expected),
+            GExprKind::RefineCheck { ty_name, arg } => {
+                let Some(rf) = self.refinements.get(ty_name).copied() else {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        expr.line,
+                        format!("unknown refinement type `{ty_name}`"),
+                    ));
+                };
+                let aty = self.check_expr_expected(arg, Some(&rf.base), env, ctx)?;
+                if aty != rf.base {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        arg.line,
+                        format!(
+                            "`{ty_name}::check` expects `{:?}`, found `{aty:?}`",
+                            rf.base
+                        ),
+                    ));
+                }
+                Ok(GType::Option(Box::new(GType::Named {
+                    name: ty_name.clone(),
+                    args: Vec::new(),
+                })))
+            }
+            GExprKind::RefineConstNew { ty_name, arg } => {
+                let Some(rf) = self.refinements.get(ty_name).copied() else {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        expr.line,
+                        format!("unknown refinement type `{ty_name}`"),
+                    ));
+                };
+                let aty = self.check_expr_expected(arg, Some(&rf.base), env, ctx)?;
+                if aty != rf.base {
+                    return Err(Diagnostic::new(
+                        "E-TYPE",
+                        arg.line,
+                        format!(
+                            "`{ty_name}::const_new` expects `{:?}`, found `{aty:?}`",
+                            rf.base
+                        ),
+                    ));
+                }
+                check_refine_const_new(rf, arg, expr.line)?;
+                Ok(GType::Named {
+                    name: ty_name.clone(),
+                    args: Vec::new(),
+                })
+            }
             GExprKind::EnumLit {
                 enum_name,
                 type_args,
                 variant,
                 payload,
             } => {
+                if let Some(rf) = self.refinements.get(enum_name).copied() {
+                    if !type_args.is_empty() {
+                        return Err(Diagnostic::new(
+                            "E-GEN-002",
+                            expr.line,
+                            format!("refinement type `{enum_name}` does not take type arguments"),
+                        ));
+                    }
+                    let GEnumLitPayload::Tuple(arg_exprs) = payload else {
+                        return Err(Diagnostic::new(
+                            "E-REFINE-002",
+                            expr.line,
+                            format!(
+                                "refinement constructor `{enum_name}::{variant}` must be called with `(...)`"
+                            ),
+                        ));
+                    };
+                    if arg_exprs.len() != 1 {
+                        return Err(Diagnostic::new(
+                            "E-TYPE",
+                            expr.line,
+                            format!(
+                                "`{enum_name}::{variant}` expects 1 argument, got {}",
+                                arg_exprs.len()
+                            ),
+                        ));
+                    }
+                    let aexpr = &arg_exprs[0];
+                    let aty = self.check_expr_expected(aexpr, Some(&rf.base), env, ctx)?;
+                    if aty != rf.base {
+                        return Err(Diagnostic::new(
+                            "E-TYPE",
+                            aexpr.line,
+                            format!(
+                                "`{enum_name}::{variant}` expects `{:?}`, found `{aty:?}`",
+                                rf.base
+                            ),
+                        ));
+                    }
+                    match variant.as_str() {
+                        "check" => {
+                            return Ok(GType::Option(Box::new(GType::Named {
+                                name: enum_name.clone(),
+                                args: Vec::new(),
+                            })));
+                        }
+                        "const_new" => {
+                            check_refine_const_new(rf, aexpr, expr.line)?;
+                            return Ok(GType::Named {
+                                name: enum_name.clone(),
+                                args: Vec::new(),
+                            });
+                        }
+                        other => {
+                            return Err(Diagnostic::new(
+                                "E-TYPE",
+                                expr.line,
+                                format!(
+                                    "unknown refinement constructor `{enum_name}::{other}`; expected `check` or `const_new`"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 let Some(en) = self.enums.get(enum_name).copied() else {
                     return Err(Diagnostic::new(
                         "E-TYPE",
@@ -2019,7 +2998,7 @@ impl<'a> Engine<'a> {
                             ta,
                             expr.line,
                             &self.structs,
-                            &self.enums,
+                            &self.enums, &self.refinements,
                             &tp_refs,
                             ctx.self_ty.is_some(),
                         )?;
@@ -2160,6 +3139,15 @@ impl<'a> Engine<'a> {
                 type_args,
                 fields,
             } => {
+                if self.refinements.contains_key(name) {
+                    return Err(Diagnostic::new(
+                        "E-REFINE-002",
+                        expr.line,
+                        format!(
+                            "refinement type `{name}` cannot be constructed directly; use `{name}::check(...)` or `{name}::const_new(...)`"
+                        ),
+                    ));
+                }
                 let Some(st) = self.structs.get(name).copied() else {
                     return Err(Diagnostic::new(
                         "E-TYPE",
@@ -2197,7 +3185,7 @@ impl<'a> Engine<'a> {
                             ta,
                             expr.line,
                             &self.structs,
-                            &self.enums,
+                            &self.enums, &self.refinements,
                             &tp_refs,
                             ctx.self_ty.is_some(),
                         )?;
@@ -2281,12 +3269,21 @@ impl<'a> Engine<'a> {
                 args,
             } => {
                 let Some(func) = self.fns.get(callee).copied() else {
-                    return Err(Diagnostic::new(
-                        "E-TYPE",
-                        expr.line,
-                        format!("unknown function `{callee}`"),
-                    ));
+                    return Err(self.diag_unknown_fn(expr.line, callee));
                 };
+                if let Some(span) = self.span_for_line(expr.line)
+                    && let Some(vis) = &span.visible_fns
+                    && !vis.contains(callee)
+                {
+                    return Err(Diagnostic::new(
+                        "E-VIS-001",
+                        expr.line,
+                        format!(
+                            "function `{callee}` is not declared or imported in module `{}`",
+                            span.mod_id
+                        ),
+                    ));
+                }
                 let (resolved_args, subst) =
                     self.resolve_call_type_args(func, type_args, args, env, ctx, expr.line)?;
                 let func_bounds = merge_bounds(&func.type_params, &func.where_preds);
@@ -2341,6 +3338,19 @@ impl<'a> Engine<'a> {
                     }
                 }
                 if sig.self_mode == SelfMode::MutRef {
+                    if let Some(kind) = ctx.pure_expr {
+                        let code = match kind {
+                            PureExprKind::Refinement => "E-REFINE-002",
+                            PureExprKind::Contract => "E-CONTRACT-002",
+                        };
+                        return Err(Diagnostic::new(
+                            code,
+                            expr.line,
+                            format!(
+                                "mutating method `{method}` is not allowed inside a pure predicate/contract"
+                            ),
+                        ));
+                    }
                     self.check_place_mutable(recv, env, ctx, expr.line)?;
                 }
                 Ok(sig.ret.substitute(&empty, Some(&recv_ty)))
@@ -2377,6 +3387,41 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn refinement_method_sig(
+        &self,
+        recv_ty: &GType,
+        method: &str,
+    ) -> Option<(bool, Vec<GType>, GType, BuiltinMethod)> {
+        let GType::Named { name, args } = recv_ty else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let rf = self.refinements.get(name)?;
+        match method {
+            "get" => {
+                let bm = if is_refinement_base_copy(&rf.base) {
+                    BuiltinMethod::RefineGet
+                } else {
+                    BuiltinMethod::RefineGetClone
+                };
+                Some((false, vec![], rf.base.clone(), bm))
+            }
+            "into_inner" => Some((false, vec![], rf.base.clone(), BuiltinMethod::RefineIntoInner)),
+            "as_str" if rf.base == GType::String => {
+                Some((false, vec![], GType::Str, BuiltinMethod::RefineAsStr))
+            }
+            "len" if matches!(rf.base, GType::String | GType::Bytes | GType::Vec(_)) => {
+                Some((false, vec![], GType::U64, BuiltinMethod::RefineLen))
+            }
+            "is_empty" if matches!(rf.base, GType::String | GType::Bytes | GType::Vec(_)) => {
+                Some((false, vec![], GType::Bool, BuiltinMethod::RefineIsEmpty))
+            }
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_builtin_method(
         &self,
@@ -2388,10 +3433,24 @@ impl<'a> Engine<'a> {
         ctx: &CheckCtx,
         line: usize,
     ) -> GResult<Option<(GType, BuiltinMethod)>> {
-        let Some((needs_mut, expected_args, ret_ty, bm)) = builtin_method_sig(recv_ty, method)
+        let Some((needs_mut, expected_args, ret_ty, bm)) = self
+            .refinement_method_sig(recv_ty, method)
+            .or_else(|| builtin_method_sig(recv_ty, method))
         else {
             return Ok(None);
         };
+        match recv_ty {
+            GType::Chan(_) => {
+                self.check_capability(line, Capability::Threads, &format!("Chan::{method}"))?;
+            }
+            GType::WaitGroup => {
+                self.check_capability(line, Capability::Threads, &format!("WaitGroup::{method}"))?;
+            }
+            GType::AtomicU64 => {
+                self.check_capability(line, Capability::Threads, &format!("AtomicU64::{method}"))?;
+            }
+            _ => {}
+        }
         if args.len() != expected_args.len() {
             return Err(Diagnostic::new(
                 "E-TYPE",
@@ -2848,11 +3907,18 @@ impl<'a> Engine<'a> {
             GType::Tuple(elems) => elems.iter().all(|e| self.is_copy_type(e)),
             GType::Option(inner) => self.is_copy_type(inner),
             GType::Result(o, e) => self.is_copy_type(o) && self.is_copy_type(e),
-            GType::Named { name, .. } => self.enums.get(name).is_some_and(|en| {
-                en.variants
-                    .iter()
-                    .all(|v| matches!(v.kind, GVariantKind::Unit))
-            }),
+            GType::Named { name, args } => {
+                (args.is_empty()
+                    && self
+                        .refinements
+                        .get(name)
+                        .is_some_and(|rf| is_refinement_base_copy(&rf.base)))
+                    || self.enums.get(name).is_some_and(|en| {
+                        en.variants
+                            .iter()
+                            .all(|v| matches!(v.kind, GVariantKind::Unit))
+                    })
+            }
             _ => false,
         }
     }
@@ -2891,6 +3957,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: ty.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 Ok(true)
@@ -3136,7 +4203,7 @@ impl<'a> Engine<'a> {
                     ta,
                     line,
                     &self.structs,
-                    &self.enums,
+                    &self.enums, &self.refinements,
                     &tp_refs,
                     ctx.self_ty.is_some(),
                 )?;
@@ -3224,6 +4291,9 @@ impl<'a> Engine<'a> {
 
         let mut found: Vec<(String, &GMethodSig)> = Vec::new();
         for imp in self.impls {
+            if !self.impl_visible_from(imp, line) {
+                continue;
+            }
             let tp_set: HashSet<&str> = imp.type_params.iter().map(|p| p.name.as_str()).collect();
             let mut m = HashMap::new();
             if match_pattern(&imp.target, recv_ty, &tp_set, &mut m) {
@@ -3297,6 +4367,9 @@ impl<'a> Engine<'a> {
             ));
         }
         for imp in self.impls.iter().filter(|i| i.trait_name == trait_name) {
+            if !self.impl_visible_from(imp, line) {
+                continue;
+            }
             let tp_set: HashSet<&str> = imp.type_params.iter().map(|p| p.name.as_str()).collect();
             let mut subst = HashMap::new();
             if match_pattern(&imp.target, ty, &tp_set, &mut subst) {
@@ -3358,7 +4431,7 @@ impl<'a> Engine<'a> {
                 res?;
             }
             GType::Map(k, v) => {
-                if !is_ord_key(k, &HashSet::new()) {
+                if !is_ord_key(k, &HashSet::new(), &self.refinements) {
                     return Err(Diagnostic::new(
                         "E-TYPE",
                         line,
@@ -3626,6 +4699,22 @@ impl<'a> Engine<'a> {
                 self.ensure_concrete_type(pt, m.line, depth + 1)?;
             }
             self.ensure_concrete_type(&ret, m.line, depth + 1)?;
+            if imp.line < self.stub_only_before_line && imp.type_params.is_empty() {
+                mono_methods.push(MonoImplMethod {
+                    name: m.name.clone(),
+                    self_mode: m.self_mode,
+                    params,
+                    ret,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    budget: m.budget,
+                    body: GBlock {
+                        stmts: Vec::new(),
+                        tail: None,
+                    },
+                });
+                continue;
+            }
             let mut env = ScopeEnv::new();
             let mut orig_env = ScopeEnv::new();
             for ((pn, orig_pt), (_, conc_pt)) in m.params.iter().zip(&params) {
@@ -3634,6 +4723,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: conc_pt.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 orig_env.insert(
@@ -3641,9 +4731,34 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: orig_pt.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
             }
+            let mono_requires = self.mono_contracts(
+                &m.requires,
+                None,
+                None,
+                subst,
+                Some(&concrete_target),
+                Some(&imp.target),
+                &imp_bounds,
+                &mut env,
+                &mut orig_env,
+                depth,
+            )?;
+            let mono_ensures = self.mono_contracts(
+                &m.ensures,
+                Some(&ret),
+                Some(&m.ret),
+                subst,
+                Some(&concrete_target),
+                Some(&imp.target),
+                &imp_bounds,
+                &mut env,
+                &mut orig_env,
+                depth,
+            )?;
             let prev_ret = std::mem::replace(&mut self.current_ret_ty, ret.clone());
             let body_res = self.mono_block_expected(
                 &m.body,
@@ -3663,6 +4778,9 @@ impl<'a> Engine<'a> {
                 self_mode: m.self_mode,
                 params,
                 ret,
+                requires: mono_requires,
+                ensures: mono_ensures,
+                budget: m.budget,
                 body,
             });
         }
@@ -3735,6 +4853,7 @@ impl<'a> Engine<'a> {
                 LocalVar {
                     ty: cty.clone(),
                     mutable: p.mutable,
+                    decl_line: 0,
                 },
             );
             orig_env.insert(
@@ -3742,6 +4861,7 @@ impl<'a> Engine<'a> {
                 LocalVar {
                     ty: p.ty.clone(),
                     mutable: p.mutable,
+                    decl_line: 0,
                 },
             );
             mono_params.push(GParam {
@@ -3753,6 +4873,49 @@ impl<'a> Engine<'a> {
         }
         let mono_ret = f.ret.substitute(&subst, None);
         self.ensure_concrete_type(&mono_ret, f.line, depth + 1)?;
+
+        if f.line < self.stub_only_before_line && f.type_params.is_empty() {
+            self.mono.functions.push(MonoFn {
+                public: f.public && type_args.is_empty(),
+                mangled_name: mangled.clone(),
+                params: mono_params,
+                ret: mono_ret,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+                budget: f.budget,
+                asm_kernel: f.asm_kernel.clone(),
+                body: GBlock {
+                    stmts: Vec::new(),
+                    tail: None,
+                },
+            });
+            return Ok(mangled);
+        }
+
+        let mono_requires = self.mono_contracts(
+            &f.requires,
+            None,
+            None,
+            &subst,
+            None,
+            None,
+            &f_bounds,
+            &mut env,
+            &mut orig_env,
+            depth,
+        )?;
+        let mono_ensures = self.mono_contracts(
+            &f.ensures,
+            Some(&mono_ret),
+            Some(&f.ret),
+            &subst,
+            None,
+            None,
+            &f_bounds,
+            &mut env,
+            &mut orig_env,
+            depth,
+        )?;
 
         let prev_ret = std::mem::replace(&mut self.current_ret_ty, mono_ret.clone());
         let body_res = self.mono_block_expected(
@@ -3774,6 +4937,10 @@ impl<'a> Engine<'a> {
             mangled_name: mangled.clone(),
             params: mono_params,
             ret: mono_ret,
+            requires: mono_requires,
+            ensures: mono_ensures,
+            budget: f.budget,
+            asm_kernel: f.asm_kernel.clone(),
             body: mono_body,
         });
         Ok(mangled)
@@ -3892,6 +5059,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: var_ty,
                         mutable: *mutable,
+                        decl_line: 0,
                     },
                 );
                 orig_env.insert(
@@ -3899,6 +5067,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: orig_var_ty,
                         mutable: *mutable,
+                        decl_line: 0,
                     },
                 );
                 GStmtKind::Let {
@@ -4093,6 +5262,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: range_ty.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 orig_env.insert(
@@ -4100,6 +5270,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: range_ty,
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 let (mb, _) = self.mono_block(
@@ -4188,6 +5359,9 @@ impl<'a> Engine<'a> {
                 format!("unknown standard library function `std::{module}::{func}`"),
             ));
         };
+        if let Some(req_cap) = sig.required_cap {
+            self.check_capability(line, req_cap, &format!("std::{module}::{func}"))?;
+        }
         if args.len() != sig.params.len() {
             return Err(Diagnostic::new(
                 "E-STD-002",
@@ -4417,6 +5591,7 @@ impl<'a> Engine<'a> {
                                     LocalVar {
                                         ty: GType::Option(Box::new(elem_ty)),
                                         mutable: false,
+                                        decl_line: 0,
                                     },
                                 );
                                 orig_env.insert(
@@ -4424,6 +5599,7 @@ impl<'a> Engine<'a> {
                                     LocalVar {
                                         ty: GType::Option(Box::new(orig_elem_ty)),
                                         mutable: false,
+                                        decl_line: 0,
                                     },
                                 );
                             }
@@ -4608,6 +5784,104 @@ impl<'a> Engine<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn mono_expr_expected(
+        &mut self,
+        expr: &GExpr,
+        expected: Option<&GType>,
+        subst: &HashMap<String, GType>,
+        self_ty: Option<&GType>,
+        orig_self_ty: Option<&GType>,
+        orig_bounds: &HashMap<String, Vec<String>>,
+        env: &mut ScopeEnv,
+        orig_env: &mut ScopeEnv,
+        depth: usize,
+    ) -> GResult<(GExpr, GType, GType)> {
+        // Keep recursive generic calls off the much larger expression match frame.
+        let (kind, ty, orig_ty) = match &expr.kind {
+            GExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                let func = self.fns[callee];
+                let mut bindings: HashMap<String, GType> = HashMap::new();
+                for (tp, ta) in func.type_params.iter().zip(type_args.iter()) {
+                    bindings.insert(tp.name.clone(), ta.substitute(subst, self_ty));
+                }
+                let func_tp_set: HashSet<&str> =
+                    func.type_params.iter().map(|p| p.name.as_str()).collect();
+                let mut margs = Vec::with_capacity(args.len());
+                for (a, param) in args.iter().zip(func.params.iter()) {
+                    let expected_param = if func.type_params.is_empty() {
+                        Some(param.ty.clone())
+                    } else {
+                        let candidate = param.ty.substitute(&bindings, None);
+                        let mut unresolved = HashSet::new();
+                        candidate.collect_type_params(&func_tp_set, &mut unresolved);
+                        if unresolved.is_empty() {
+                            Some(candidate)
+                        } else {
+                            None
+                        }
+                    };
+                    let (ma, aty, _) = self.mono_expr_expected(
+                        a,
+                        expected_param.as_ref(),
+                        subst,
+                        self_ty,
+                        orig_self_ty,
+                        orig_bounds,
+                        env,
+                        orig_env,
+                        depth,
+                    )?;
+                    unify_type(&param.ty, &aty, &func.type_params, &mut bindings, expr.line)?;
+                    margs.push(ma);
+                }
+                let concrete_args: Vec<GType> = func
+                    .type_params
+                    .iter()
+                    .map(|tp| bindings[&tp.name].clone())
+                    .collect();
+                let mangled_callee =
+                    self.monomorphize_fn(func, &concrete_args, expr.line, depth + 1)?;
+                let ret_ty = func.ret.substitute(&bindings, None);
+                (
+                    GExprKind::Call {
+                        callee: mangled_callee,
+                        type_args: Vec::new(),
+                        args: margs,
+                    },
+                    ret_ty.clone(),
+                    ret_ty,
+                )
+            }
+            _ => {
+                return self.mono_non_call(
+                    expr,
+                    expected,
+                    subst,
+                    self_ty,
+                    orig_self_ty,
+                    orig_bounds,
+                    env,
+                    orig_env,
+                    depth,
+                );
+            }
+        };
+        Ok((
+            GExpr {
+                line: expr.line,
+                kind,
+            },
+            ty,
+            orig_ty,
+        ))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn mono_non_call(
         &mut self,
         expr: &GExpr,
         expected: Option<&GType>,
@@ -5010,7 +6284,14 @@ impl<'a> Engine<'a> {
             GExprKind::BinOp { op, left, right } => {
                 let exp_side = match op {
                     BinOp::And | BinOp::Or => Some(&GType::Bool),
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => expected.filter(|t| t.is_int()),
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => expected.filter(|t| t.is_int()),
                     _ => None,
                 };
                 let (ml, lt, olt, mr) = if exp_side.is_some() {
@@ -5085,7 +6366,14 @@ impl<'a> Engine<'a> {
                     (ml, lt, olt, mr)
                 };
                 let (rty, orty) = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => (lt, olt),
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Rem
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => (lt, olt),
                     _ => (GType::Bool, GType::Bool),
                 };
                 (
@@ -5112,12 +6400,113 @@ impl<'a> Engine<'a> {
                 )?;
                 (GExprKind::Block(mblk), bty.clone(), bty)
             }
+            GExprKind::RefineCheck { ty_name, arg } => {
+                let rf = self.refinements[ty_name];
+                let (marg, _, _) = self.mono_expr_expected(
+                    arg,
+                    Some(&rf.base),
+                    subst,
+                    self_ty,
+                    orig_self_ty,
+                    orig_bounds,
+                    env,
+                    orig_env,
+                    depth,
+                )?;
+                let ret_ty = GType::Option(Box::new(GType::Named {
+                    name: ty_name.clone(),
+                    args: Vec::new(),
+                }));
+                (
+                    GExprKind::RefineCheck {
+                        ty_name: ty_name.clone(),
+                        arg: Box::new(marg),
+                    },
+                    ret_ty.clone(),
+                    ret_ty,
+                )
+            }
+            GExprKind::RefineConstNew { ty_name, arg } => {
+                let rf = self.refinements[ty_name];
+                let (marg, _, _) = self.mono_expr_expected(
+                    arg,
+                    Some(&rf.base),
+                    subst,
+                    self_ty,
+                    orig_self_ty,
+                    orig_bounds,
+                    env,
+                    orig_env,
+                    depth,
+                )?;
+                let ret_ty = GType::Named {
+                    name: ty_name.clone(),
+                    args: Vec::new(),
+                };
+                (
+                    GExprKind::RefineConstNew {
+                        ty_name: ty_name.clone(),
+                        arg: Box::new(marg),
+                    },
+                    ret_ty.clone(),
+                    ret_ty,
+                )
+            }
             GExprKind::EnumLit {
                 enum_name,
                 type_args,
                 variant,
                 payload,
             } => {
+                if let Some(rf) = self.refinements.get(enum_name).copied() {
+                    let GEnumLitPayload::Tuple(arg_exprs) = payload else {
+                        unreachable!()
+                    };
+                    let (marg, _, _) = self.mono_expr_expected(
+                        &arg_exprs[0],
+                        Some(&rf.base),
+                        subst,
+                        self_ty,
+                        orig_self_ty,
+                        orig_bounds,
+                        env,
+                        orig_env,
+                        depth,
+                    )?;
+                    if variant == "check" {
+                        let ret_ty = GType::Option(Box::new(GType::Named {
+                            name: enum_name.clone(),
+                            args: Vec::new(),
+                        }));
+                        return Ok((
+                            GExpr {
+                                line: expr.line,
+                                kind: GExprKind::RefineCheck {
+                                    ty_name: enum_name.clone(),
+                                    arg: Box::new(marg),
+                                },
+                            },
+                            ret_ty.clone(),
+                            ret_ty,
+                        ));
+                    } else {
+                        let ret_ty = GType::Named {
+                            name: enum_name.clone(),
+                            args: Vec::new(),
+                        };
+                        return Ok((
+                            GExpr {
+                                line: expr.line,
+                                kind: GExprKind::RefineConstNew {
+                                    ty_name: enum_name.clone(),
+                                    arg: Box::new(marg),
+                                },
+                            },
+                            ret_ty.clone(),
+                            ret_ty,
+                        ));
+                    }
+                }
                 let en = self.enums[enum_name];
                 let vdef = en.variants.iter().find(|v| v.name == *variant).unwrap();
                 let mut bindings: HashMap<String, GType> = HashMap::new();
@@ -5364,64 +6753,7 @@ impl<'a> Engine<'a> {
                     concrete_ty,
                 )
             }
-            GExprKind::Call {
-                callee,
-                type_args,
-                args,
-            } => {
-                let func = self.fns[callee];
-                let mut bindings: HashMap<String, GType> = HashMap::new();
-                for (tp, ta) in func.type_params.iter().zip(type_args.iter()) {
-                    bindings.insert(tp.name.clone(), ta.substitute(subst, self_ty));
-                }
-                let func_tp_set: HashSet<&str> =
-                    func.type_params.iter().map(|p| p.name.as_str()).collect();
-                let mut margs = Vec::with_capacity(args.len());
-                for (a, param) in args.iter().zip(func.params.iter()) {
-                    let expected_param = if func.type_params.is_empty() {
-                        Some(param.ty.clone())
-                    } else {
-                        let candidate = param.ty.substitute(&bindings, None);
-                        let mut unresolved = HashSet::new();
-                        candidate.collect_type_params(&func_tp_set, &mut unresolved);
-                        if unresolved.is_empty() {
-                            Some(candidate)
-                        } else {
-                            None
-                        }
-                    };
-                    let (ma, aty, _) = self.mono_expr_expected(
-                        a,
-                        expected_param.as_ref(),
-                        subst,
-                        self_ty,
-                        orig_self_ty,
-                        orig_bounds,
-                        env,
-                        orig_env,
-                        depth,
-                    )?;
-                    unify_type(&param.ty, &aty, &func.type_params, &mut bindings, expr.line)?;
-                    margs.push(ma);
-                }
-                let concrete_args: Vec<GType> = func
-                    .type_params
-                    .iter()
-                    .map(|tp| bindings[&tp.name].clone())
-                    .collect();
-                let mangled_callee =
-                    self.monomorphize_fn(func, &concrete_args, expr.line, depth + 1)?;
-                let ret_ty = func.ret.substitute(&bindings, None);
-                (
-                    GExprKind::Call {
-                        callee: mangled_callee,
-                        type_args: Vec::new(),
-                        args: margs,
-                    },
-                    ret_ty.clone(),
-                    ret_ty,
-                )
-            }
+            GExprKind::Call { .. } => unreachable!("handled by mono_expr_expected"),
             GExprKind::MethodCall {
                 recv, method, args, ..
             } => self.mono_method_call(
@@ -5531,7 +6863,10 @@ impl<'a> Engine<'a> {
             orig_env,
             depth,
         )?;
-        if let Some((_, exp_args, ret_ty, bm)) = builtin_method_sig(&rty, method) {
+        if let Some((_, exp_args, ret_ty, bm)) = self
+            .refinement_method_sig(&rty, method)
+            .or_else(|| builtin_method_sig(&rty, method))
+        {
             let mut margs = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
                 margs.push(
@@ -5549,7 +6884,9 @@ impl<'a> Engine<'a> {
                     .0,
                 );
             }
-            let orig_ret = builtin_method_sig(&orty, method)
+            let orig_ret = self
+                .refinement_method_sig(&orty, method)
+                .or_else(|| builtin_method_sig(&orty, method))
                 .map(|(_, _, rt, _)| rt)
                 .unwrap_or_else(|| ret_ty.clone());
             Ok((
@@ -5637,6 +6974,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: ty.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 orig_env.insert(
@@ -5644,6 +6982,7 @@ impl<'a> Engine<'a> {
                     LocalVar {
                         ty: orig_ty.clone(),
                         mutable: false,
+                        decl_line: 0,
                     },
                 );
                 Ok(GPattern::Binding(name.clone()))
@@ -5984,6 +7323,24 @@ fn builtin_method_sig(
                 recv_ty.clone(),
                 BuiltinMethod::IntSaturatingSub,
             )),
+            "wrapping_add" => Some((
+                false,
+                vec![recv_ty.clone()],
+                recv_ty.clone(),
+                BuiltinMethod::IntWrappingAdd,
+            )),
+            "wrapping_sub" => Some((
+                false,
+                vec![recv_ty.clone()],
+                recv_ty.clone(),
+                BuiltinMethod::IntWrappingSub,
+            )),
+            "wrapping_mul" => Some((
+                false,
+                vec![recv_ty.clone()],
+                recv_ty.clone(),
+                BuiltinMethod::IntWrappingMul,
+            )),
             "checked_add" => Some((
                 false,
                 vec![recv_ty.clone()],
@@ -5995,6 +7352,24 @@ fn builtin_method_sig(
                 vec![recv_ty.clone()],
                 GType::Option(Box::new(recv_ty.clone())),
                 BuiltinMethod::IntCheckedSub,
+            )),
+            "checked_mul" => Some((
+                false,
+                vec![recv_ty.clone()],
+                GType::Option(Box::new(recv_ty.clone())),
+                BuiltinMethod::IntCheckedMul,
+            )),
+            "checked_div" => Some((
+                false,
+                vec![recv_ty.clone()],
+                GType::Option(Box::new(recv_ty.clone())),
+                BuiltinMethod::IntCheckedDiv,
+            )),
+            "checked_rem" => Some((
+                false,
+                vec![recv_ty.clone()],
+                GType::Option(Box::new(recv_ty.clone())),
+                BuiltinMethod::IntCheckedRem,
             )),
             "try_to_i32" => Some((
                 false,
@@ -6275,6 +7650,36 @@ fn builtin_method_sig(
                 GType::Option(Box::new(GType::U64)),
                 BuiltinMethod::BytesGetByte,
             )),
+            "find_byte" => Some((
+                false,
+                vec![GType::U64, GType::U64],
+                GType::Option(Box::new(GType::U64)),
+                BuiltinMethod::BytesFindByte,
+            )),
+            "find_byte2" => Some((
+                false,
+                vec![GType::U64, GType::U64, GType::U64],
+                GType::Option(Box::new(GType::U64)),
+                BuiltinMethod::BytesFindByte2,
+            )),
+            "rfind_byte" => Some((
+                false,
+                vec![GType::U64, GType::U64, GType::U64],
+                GType::Option(Box::new(GType::U64)),
+                BuiltinMethod::BytesRfindByte,
+            )),
+            "count_byte" => Some((
+                false,
+                vec![GType::U64, GType::U64, GType::U64],
+                GType::U64,
+                BuiltinMethod::BytesCountByte,
+            )),
+            "find_json_escape" => Some((
+                false,
+                vec![GType::U64],
+                GType::Option(Box::new(GType::U64)),
+                BuiltinMethod::BytesFindJsonEscape,
+            )),
             "to_ascii_lowercase" => Some((
                 false,
                 vec![],
@@ -6316,6 +7721,22 @@ fn is_untyped_int_expr(expr: &GExpr) -> bool {
     match &expr.kind {
         GExprKind::Int(_) => true,
         GExprKind::UnaryNeg(inner) => matches!(inner.kind, GExprKind::Int(_)),
+        _ => false,
+    }
+}
+
+fn is_bad_shift(amount: &GExpr, width: u64) -> bool {
+    match &amount.kind {
+        GExprKind::Int(n) => *n >= width,
+        GExprKind::UnaryNeg(inner) => matches!(inner.kind, GExprKind::Int(n) if n != 0),
+        _ => false,
+    }
+}
+
+fn is_zero_literal(expr: &GExpr) -> bool {
+    match &expr.kind {
+        GExprKind::Int(n) => *n == 0,
+        GExprKind::UnaryNeg(inner) => matches!(inner.kind, GExprKind::Int(0)),
         _ => false,
     }
 }
@@ -6644,7 +8065,9 @@ fn collect_free_vars_expr(
         | GExprKind::AtomicU64New(base)
         | GExprKind::SomeVal(base)
         | GExprKind::OkVal(base)
-        | GExprKind::ErrVal(base) => collect_free_vars_expr(base, bound, seen, out),
+        | GExprKind::ErrVal(base)
+        | GExprKind::RefineCheck { arg: base, .. }
+        | GExprKind::RefineConstNew { arg: base, .. } => collect_free_vars_expr(base, bound, seen, out),
         GExprKind::BinOp { left, right, .. }
         | GExprKind::SaturatingRangeCap {
             start: left,
@@ -6729,5 +8152,1110 @@ fn collect_pat_bindings(pat: &GPattern, out: &mut HashSet<String>) {
             }
         },
         _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- Wave E4B: Purity & Const Refinement Eval
+
+fn is_concurrency_or_mutating_builtin(bm: BuiltinMethod) -> bool {
+    matches!(
+        bm,
+        BuiltinMethod::VecReserve
+            | BuiltinMethod::MapRemove
+            | BuiltinMethod::BytesPushByte
+            | BuiltinMethod::BytesExtendStr
+            | BuiltinMethod::StringPushStr
+            | BuiltinMethod::ChanSend
+            | BuiltinMethod::ChanTrySend
+            | BuiltinMethod::ChanRecv
+            | BuiltinMethod::ChanTryRecv
+            | BuiltinMethod::ChanClose
+            | BuiltinMethod::WgAdd
+            | BuiltinMethod::WgDone
+            | BuiltinMethod::WgWait
+            | BuiltinMethod::AtomicStore
+            | BuiltinMethod::AtomicAdd
+            | BuiltinMethod::AtomicSub
+            | BuiltinMethod::AtomicCas
+    )
+}
+
+fn is_concurrency_method_name(method: &str) -> bool {
+    matches!(
+        method,
+        "send"
+            | "try_send"
+            | "recv"
+            | "try_recv"
+            | "close"
+            | "add"
+            | "sub"
+            | "cas"
+            | "done"
+            | "wait"
+            | "store"
+            | "fetch_add"
+            | "fetch_sub"
+            | "compare_exchange"
+    )
+}
+
+fn is_direct_mutating_method_name(method: &str) -> bool {
+    is_concurrency_method_name(method)
+        || matches!(
+            method,
+            "push"
+                | "pop"
+                | "clear"
+                | "insert"
+                | "remove"
+                | "push_byte"
+                | "extend_str"
+                | "push_str"
+                | "reserve"
+        )
+}
+
+fn is_pure_builtin_method_name(method: &str) -> bool {
+    matches!(
+        method,
+        "len"
+            | "capacity"
+            | "is_empty"
+            | "get"
+            | "get_byte"
+            | "find_byte"
+            | "find_byte2"
+            | "rfind_byte"
+            | "count_byte"
+            | "find_json_escape"
+            | "to_ascii_lowercase"
+            | "contains"
+            | "contains_key"
+            | "starts_with"
+            | "ends_with"
+            | "as_bytes"
+            | "trim"
+            | "eq_ignore_ascii_case"
+            | "to_string"
+            | "as_str"
+            | "into_inner"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
+            | "unwrap_or"
+            | "load"
+            | "saturating_add"
+            | "saturating_sub"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+            | "checked_div"
+            | "checked_rem"
+            | "try_to_i32"
+            | "try_to_i64"
+            | "try_to_u64"
+    )
+}
+
+impl<'a> Engine<'a> {
+    fn check_expr_purity(
+        &self,
+        expr: &GExpr,
+        kind: PureExprKind,
+        default_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let code = match kind {
+            PureExprKind::Refinement => "E-REFINE-002",
+            PureExprKind::Contract => "E-CONTRACT-002",
+        };
+        let label = match kind {
+            PureExprKind::Refinement => "refinement predicate",
+            PureExprKind::Contract => "contract clause",
+        };
+        let line = if expr.line > 0 { expr.line } else { default_line };
+        match &expr.kind {
+            GExprKind::Int(_)
+            | GExprKind::TypedInt { .. }
+            | GExprKind::Bool(_)
+            | GExprKind::Str(_)
+            | GExprKind::Unit
+            | GExprKind::Var(_)
+            | GExprKind::SelfVal
+            | GExprKind::StringNew
+            | GExprKind::StringFrom(_)
+            | GExprKind::VecNew(_)
+            | GExprKind::MapNew(_)
+            | GExprKind::BytesNew
+            | GExprKind::NoneVal(_) => Ok(()),
+            GExprKind::ChanNew(_, _) | GExprKind::WaitGroupNew | GExprKind::AtomicU64New(_) => {
+                Err(Diagnostic::new(
+                    code,
+                    line,
+                    format!("concurrency primitives are not allowed inside a pure {label}"),
+                ))
+            }
+            GExprKind::FieldAccess { base, .. }
+            | GExprKind::UnaryNot(base)
+            | GExprKind::UnaryNeg(base)
+            | GExprKind::Cast { expr: base, .. }
+            | GExprKind::VecWithCapacity(_, base)
+            | GExprKind::BytesWithCapacity(base)
+            | GExprKind::SomeVal(base)
+            | GExprKind::OkVal(base)
+            | GExprKind::ErrVal(base)
+            | GExprKind::RefineCheck { arg: base, .. }
+            | GExprKind::RefineConstNew { arg: base, .. } => {
+                self.check_expr_purity(base, kind, line, visited)
+            }
+            GExprKind::BinOp { left, right, .. }
+            | GExprKind::SaturatingRangeCap {
+                start: left,
+                end: right,
+                ..
+            } => {
+                self.check_expr_purity(left, kind, line, visited)?;
+                self.check_expr_purity(right, kind, line, visited)
+            }
+            GExprKind::Tuple(es) => {
+                for e in es {
+                    self.check_expr_purity(e, kind, line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Call { callee, args, .. } => {
+                for a in args {
+                    self.check_expr_purity(a, kind, line, visited)?;
+                }
+                self.check_callee_purity(callee, kind, line, visited)
+            }
+            GExprKind::StdCall { module, func, args } => {
+                if module == "testing" {
+                    return Err(Diagnostic::new(
+                        code,
+                        line,
+                        format!(
+                            "`std::testing::{func}` is stateful and not allowed inside a pure {label}"
+                        ),
+                    ));
+                }
+                if let Some(cap) =
+                    crate::stdlib::lookup_std_fn(module, func).and_then(|s| s.required_cap)
+                {
+                    return Err(Diagnostic::new(
+                        code,
+                        line,
+                        format!(
+                            "`std::{module}::{func}` requires capability `{cap}` and is not allowed inside a pure {label}"
+                        ),
+                    ));
+                }
+                for a in args {
+                    self.check_expr_purity(a, kind, line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.check_expr_purity(e, kind, line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::EnumLit { payload, .. } => match payload {
+                GEnumLitPayload::Unit => Ok(()),
+                GEnumLitPayload::Tuple(es) => {
+                    for e in es {
+                        self.check_expr_purity(e, kind, line, visited)?;
+                    }
+                    Ok(())
+                }
+                GEnumLitPayload::Struct(fs) => {
+                    for (_, e) in fs {
+                        self.check_expr_purity(e, kind, line, visited)?;
+                    }
+                    Ok(())
+                }
+            },
+            GExprKind::MethodCall {
+                recv,
+                method,
+                args,
+                resolved_trait,
+                builtin,
+            } => {
+                if builtin.is_some_and(is_concurrency_or_mutating_builtin)
+                    || (resolved_trait.is_none() && is_direct_mutating_method_name(method))
+                {
+                    return Err(Diagnostic::new(
+                        code,
+                        line,
+                        format!(
+                            "mutating/effectful method `{method}` is not allowed inside a pure {label}"
+                        ),
+                    ));
+                }
+                self.check_expr_purity(recv, kind, line, visited)?;
+                for a in args {
+                    self.check_expr_purity(a, kind, line, visited)?;
+                }
+                self.check_method_callee_purity(
+                    method,
+                    resolved_trait.as_ref(),
+                    kind,
+                    line,
+                    visited,
+                )
+            }
+            GExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr_purity(cond, kind, line, visited)?;
+                self.check_block_purity(then_branch, kind, line, visited)?;
+                if let Some(eb) = else_branch {
+                    self.check_block_purity(eb, kind, line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Match { scrutinee, arms } => {
+                self.check_expr_purity(scrutinee, kind, line, visited)?;
+                for a in arms {
+                    self.check_expr_purity(&a.body, kind, a.line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Block(b) => self.check_block_purity(b, kind, line, visited),
+        }
+    }
+
+    fn check_block_purity(
+        &self,
+        block: &GBlock,
+        kind: PureExprKind,
+        default_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let code = match kind {
+            PureExprKind::Refinement => "E-REFINE-002",
+            PureExprKind::Contract => "E-CONTRACT-002",
+        };
+        let label = match kind {
+            PureExprKind::Refinement => "refinement predicate",
+            PureExprKind::Contract => "contract clause",
+        };
+        for s in &block.stmts {
+            match &s.kind {
+                GStmtKind::Let { init, .. } => {
+                    self.check_expr_purity(init, kind, s.line, visited)?;
+                }
+                GStmtKind::Expr(e) => {
+                    self.check_expr_purity(e, kind, s.line, visited)?;
+                }
+                GStmtKind::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.check_expr_purity(cond, kind, s.line, visited)?;
+                    self.check_block_purity(then_branch, kind, s.line, visited)?;
+                    if let Some(eb) = else_branch {
+                        self.check_block_purity(eb, kind, s.line, visited)?;
+                    }
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        code,
+                        s.line,
+                        format!(
+                            "side-effecting or control-flow statement is not allowed inside a pure {label}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.check_expr_purity(tail, kind, default_line, visited)?;
+        }
+        Ok(())
+    }
+
+    fn check_callee_purity(
+        &self,
+        callee: &str,
+        kind: PureExprKind,
+        call_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let key = format!("fn:{callee}");
+        if !visited.insert(key) {
+            return Ok(());
+        }
+        if let Some(f) = self.fns.get(callee) {
+            self.check_helper_block_purity(&f.body, callee, kind, call_line, visited)?;
+        }
+        Ok(())
+    }
+
+    fn check_method_callee_purity(
+        &self,
+        method: &str,
+        resolved_trait: Option<&(GType, String, SelfMode)>,
+        kind: PureExprKind,
+        call_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let code = match kind {
+            PureExprKind::Refinement => "E-REFINE-002",
+            PureExprKind::Contract => "E-CONTRACT-002",
+        };
+        let label = match kind {
+            PureExprKind::Refinement => "refinement predicate",
+            PureExprKind::Contract => "contract clause",
+        };
+        if let Some((target_ty, trait_name, self_mode)) = resolved_trait {
+            if *self_mode == SelfMode::MutRef {
+                return Err(Diagnostic::new(
+                    code,
+                    call_line,
+                    format!(
+                        "mutating trait method `{trait_name}::{method}` is not allowed inside a pure {label}"
+                    ),
+                ));
+            }
+            let target_mangled = target_ty.mangle();
+            for imp in self.impls {
+                if imp.trait_name != *trait_name {
+                    continue;
+                }
+                if let Some(m) = imp.methods.iter().find(|m| m.name == method) {
+                    let key = format!("impl:{trait_name}:{target_mangled}::{}", m.name);
+                    if visited.insert(key) {
+                        self.check_helper_block_purity(
+                            &m.body,
+                            &format!("{trait_name}::{method}"),
+                            kind,
+                            call_line,
+                            visited,
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if is_pure_builtin_method_name(method) {
+            return Ok(());
+        }
+        for imp in self.impls {
+            if !self.impl_visible_from(imp, call_line) {
+                continue;
+            }
+            if let Some(m) = imp.methods.iter().find(|m| m.name == method) {
+                if m.self_mode == SelfMode::MutRef {
+                    return Err(Diagnostic::new(
+                        code,
+                        call_line,
+                        format!(
+                            "mutating trait method `{}::{method}` is not allowed inside a pure {label}",
+                            imp.trait_name
+                        ),
+                    ));
+                }
+                let key = format!(
+                    "impl:{}:{}::{}",
+                    imp.trait_name,
+                    imp.target.mangle(),
+                    m.name
+                );
+                if visited.insert(key) {
+                    self.check_helper_block_purity(
+                        &m.body,
+                        &format!("{}::{method}", imp.trait_name),
+                        kind,
+                        call_line,
+                        visited,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_helper_block_purity(
+        &self,
+        block: &GBlock,
+        helper_name: &str,
+        kind: PureExprKind,
+        call_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let code = match kind {
+            PureExprKind::Refinement => "E-REFINE-002",
+            PureExprKind::Contract => "E-CONTRACT-002",
+        };
+        let label = match kind {
+            PureExprKind::Refinement => "refinement predicate",
+            PureExprKind::Contract => "contract clause",
+        };
+        for s in &block.stmts {
+            match &s.kind {
+                GStmtKind::Let { init, .. } => {
+                    self.check_helper_expr_purity(init, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Assign { value, .. } => {
+                    self.check_helper_expr_purity(value, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Expr(e) => {
+                    self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Return(Some(e)) => {
+                    self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Return(None) | GStmtKind::Break | GStmtKind::Continue => {}
+                GStmtKind::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.check_helper_expr_purity(cond, helper_name, kind, call_line, visited)?;
+                    self.check_helper_block_purity(
+                        then_branch,
+                        helper_name,
+                        kind,
+                        call_line,
+                        visited,
+                    )?;
+                    if let Some(eb) = else_branch {
+                        self.check_helper_block_purity(eb, helper_name, kind, call_line, visited)?;
+                    }
+                }
+                GStmtKind::ForRange {
+                    start, end, body, ..
+                } => {
+                    self.check_helper_expr_purity(start, helper_name, kind, call_line, visited)?;
+                    self.check_helper_expr_purity(end, helper_name, kind, call_line, visited)?;
+                    self.check_helper_block_purity(body, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::While { cond, body } => {
+                    self.check_helper_expr_purity(cond, helper_name, kind, call_line, visited)?;
+                    self.check_helper_block_purity(body, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Assert { cond } => {
+                    self.check_helper_expr_purity(cond, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::AssertEq { left, right } => {
+                    self.check_helper_expr_purity(left, helper_name, kind, call_line, visited)?;
+                    self.check_helper_expr_purity(right, helper_name, kind, call_line, visited)?;
+                }
+                GStmtKind::Println(_)
+                | GStmtKind::Scope(_)
+                | GStmtKind::Spawn { .. }
+                | GStmtKind::Select { .. }
+                | GStmtKind::Defer(_) => {
+                    return Err(Diagnostic::new(
+                        code,
+                        call_line,
+                        format!(
+                            "helper `{helper_name}` performs side effects or concurrency and cannot be called from a pure {label}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(tail) = &block.tail {
+            self.check_helper_expr_purity(tail, helper_name, kind, call_line, visited)?;
+        }
+        Ok(())
+    }
+
+    fn check_helper_expr_purity(
+        &self,
+        expr: &GExpr,
+        helper_name: &str,
+        kind: PureExprKind,
+        call_line: usize,
+        visited: &mut HashSet<String>,
+    ) -> GResult {
+        let code = match kind {
+            PureExprKind::Refinement => "E-REFINE-002",
+            PureExprKind::Contract => "E-CONTRACT-002",
+        };
+        let label = match kind {
+            PureExprKind::Refinement => "refinement predicate",
+            PureExprKind::Contract => "contract clause",
+        };
+        match &expr.kind {
+            GExprKind::Int(_)
+            | GExprKind::TypedInt { .. }
+            | GExprKind::Bool(_)
+            | GExprKind::Str(_)
+            | GExprKind::Unit
+            | GExprKind::Var(_)
+            | GExprKind::SelfVal
+            | GExprKind::StringNew
+            | GExprKind::StringFrom(_)
+            | GExprKind::VecNew(_)
+            | GExprKind::MapNew(_)
+            | GExprKind::BytesNew
+            | GExprKind::NoneVal(_) => Ok(()),
+            GExprKind::ChanNew(_, _) | GExprKind::WaitGroupNew | GExprKind::AtomicU64New(_) => {
+                Err(Diagnostic::new(
+                    code,
+                    call_line,
+                    format!(
+                        "helper `{helper_name}` uses concurrency primitives and cannot be called from a pure {label}"
+                    ),
+                ))
+            }
+            GExprKind::FieldAccess { base, .. }
+            | GExprKind::UnaryNot(base)
+            | GExprKind::UnaryNeg(base)
+            | GExprKind::Cast { expr: base, .. }
+            | GExprKind::VecWithCapacity(_, base)
+            | GExprKind::BytesWithCapacity(base)
+            | GExprKind::SomeVal(base)
+            | GExprKind::OkVal(base)
+            | GExprKind::ErrVal(base)
+            | GExprKind::RefineCheck { arg: base, .. }
+            | GExprKind::RefineConstNew { arg: base, .. } => {
+                self.check_helper_expr_purity(base, helper_name, kind, call_line, visited)
+            }
+            GExprKind::BinOp { left, right, .. }
+            | GExprKind::SaturatingRangeCap {
+                start: left,
+                end: right,
+                ..
+            } => {
+                self.check_helper_expr_purity(left, helper_name, kind, call_line, visited)?;
+                self.check_helper_expr_purity(right, helper_name, kind, call_line, visited)
+            }
+            GExprKind::Tuple(es) => {
+                for e in es {
+                    self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Call { callee, args, .. } => {
+                for a in args {
+                    self.check_helper_expr_purity(a, helper_name, kind, call_line, visited)?;
+                }
+                self.check_callee_purity(callee, kind, call_line, visited)
+            }
+            GExprKind::StdCall { module, func, args } => {
+                if module == "testing" {
+                    return Err(Diagnostic::new(
+                        code,
+                        call_line,
+                        format!(
+                            "helper `{helper_name}` calls stateful `std::testing::{func}` and cannot be called from a pure {label}"
+                        ),
+                    ));
+                }
+                if let Some(cap) =
+                    crate::stdlib::lookup_std_fn(module, func).and_then(|s| s.required_cap)
+                {
+                    return Err(Diagnostic::new(
+                        code,
+                        call_line,
+                        format!(
+                            "helper `{helper_name}` calls `std::{module}::{func}` (requires `{cap}`) and cannot be called from a pure {label}"
+                        ),
+                    ));
+                }
+                for a in args {
+                    self.check_helper_expr_purity(a, helper_name, kind, call_line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::EnumLit { payload, .. } => match payload {
+                GEnumLitPayload::Unit => Ok(()),
+                GEnumLitPayload::Tuple(es) => {
+                    for e in es {
+                        self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                    }
+                    Ok(())
+                }
+                GEnumLitPayload::Struct(fs) => {
+                    for (_, e) in fs {
+                        self.check_helper_expr_purity(e, helper_name, kind, call_line, visited)?;
+                    }
+                    Ok(())
+                }
+            },
+            GExprKind::MethodCall {
+                recv,
+                method,
+                args,
+                resolved_trait,
+                ..
+            } => {
+                if is_concurrency_method_name(method) {
+                    return Err(Diagnostic::new(
+                        code,
+                        call_line,
+                        format!(
+                            "helper `{helper_name}` calls shared-state/concurrency method `{method}` and cannot be called from a pure {label}"
+                        ),
+                    ));
+                }
+                self.check_helper_expr_purity(recv, helper_name, kind, call_line, visited)?;
+                for a in args {
+                    self.check_helper_expr_purity(a, helper_name, kind, call_line, visited)?;
+                }
+                self.check_method_callee_purity(
+                    method,
+                    resolved_trait.as_ref(),
+                    kind,
+                    call_line,
+                    visited,
+                )
+            }
+            GExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_helper_expr_purity(cond, helper_name, kind, call_line, visited)?;
+                self.check_helper_block_purity(then_branch, helper_name, kind, call_line, visited)?;
+                if let Some(eb) = else_branch {
+                    self.check_helper_block_purity(eb, helper_name, kind, call_line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Match { scrutinee, arms } => {
+                self.check_helper_expr_purity(scrutinee, helper_name, kind, call_line, visited)?;
+                for a in arms {
+                    self.check_helper_expr_purity(&a.body, helper_name, kind, call_line, visited)?;
+                }
+                Ok(())
+            }
+            GExprKind::Block(b) => {
+                self.check_helper_block_purity(b, helper_name, kind, call_line, visited)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConstVal {
+    U64(u64),
+    I32(i32),
+    I64(i64),
+    Bool(bool),
+    Str(String),
+    Bytes(Vec<u8>),
+    EmptyVec,
+}
+
+impl std::fmt::Display for ConstVal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstVal::U64(v) => write!(f, "{v}"),
+            ConstVal::I32(v) => write!(f, "{v}"),
+            ConstVal::I64(v) => write!(f, "{v}"),
+            ConstVal::Bool(v) => write!(f, "{v}"),
+            ConstVal::Str(s) => write!(f, "{s:?}"),
+            ConstVal::Bytes(b) => write!(f, "Bytes(len={})", b.len()),
+            ConstVal::EmptyVec => write!(f, "Vec::new()"),
+        }
+    }
+}
+
+enum ConstEvalErr {
+    NonConst,
+    Trap(String),
+}
+
+fn check_refine_const_new(rf: &GRefinementDef, arg: &GExpr, line: usize) -> GResult {
+    let val = match eval_const_expr(arg, None, Some(&rf.base)) {
+        Ok(v) => v,
+        Err(ConstEvalErr::NonConst) => {
+            return Err(Diagnostic::new(
+                "E-REFINE-001",
+                line,
+                format!(
+                    "`{}::const_new(...)` requires a compile-time constant argument; use `{}::check(...)` for runtime values",
+                    rf.name, rf.name
+                ),
+            ));
+        }
+        Err(ConstEvalErr::Trap(msg)) => {
+            return Err(Diagnostic::new(
+                "E-REFINE-001",
+                line,
+                format!(
+                    "compile-time evaluation failed in `{}::const_new(...)`: {msg}",
+                    rf.name
+                ),
+            ));
+        }
+    };
+    match eval_const_expr(&rf.predicate, Some(&val), Some(&GType::Bool)) {
+        Ok(ConstVal::Bool(true)) => Ok(()),
+        Ok(ConstVal::Bool(false)) => Err(Diagnostic::new(
+            "E-REFINE-001",
+            line,
+            format!(
+                "refinement `{}` predicate `{}` failed at compile time for `{val}`",
+                rf.name, rf.pred_text
+            ),
+        )),
+        Ok(_) => Err(Diagnostic::new(
+            "E-REFINE-001",
+            line,
+            format!(
+                "refinement `{}` predicate did not evaluate to `bool`",
+                rf.name
+            ),
+        )),
+        Err(ConstEvalErr::Trap(msg)) => Err(Diagnostic::new(
+            "E-REFINE-001",
+            line,
+            format!(
+                "refinement `{}` predicate `{}` failed at compile time for `{val}`: {msg}",
+                rf.name, rf.pred_text
+            ),
+        )),
+        Err(ConstEvalErr::NonConst) => Err(Diagnostic::new(
+            "E-REFINE-001",
+            line,
+            format!(
+                "refinement `{}` predicate `{}` cannot be folded at compile time; use `{}::check(...)`",
+                rf.name, rf.pred_text, rf.name
+            ),
+        )),
+    }
+}
+
+fn eval_const_expr(
+    expr: &GExpr,
+    self_val: Option<&ConstVal>,
+    expected: Option<&GType>,
+) -> Result<ConstVal, ConstEvalErr> {
+    match &expr.kind {
+        GExprKind::SelfVal => self_val.cloned().ok_or(ConstEvalErr::NonConst),
+        GExprKind::Bool(b) => Ok(ConstVal::Bool(*b)),
+        GExprKind::Str(s) | GExprKind::StringFrom(s) => Ok(ConstVal::Str(s.clone())),
+        GExprKind::StringNew => Ok(ConstVal::Str(String::new())),
+        GExprKind::BytesNew => Ok(ConstVal::Bytes(Vec::new())),
+        GExprKind::VecNew(_) => Ok(ConstVal::EmptyVec),
+        GExprKind::Int(n) => match expected {
+            Some(GType::I32) => i32::try_from(*n)
+                .map(ConstVal::I32)
+                .map_err(|_| ConstEvalErr::Trap("integer literal out of i32 range".into())),
+            Some(GType::I64) => i64::try_from(*n)
+                .map(ConstVal::I64)
+                .map_err(|_| ConstEvalErr::Trap("integer literal out of i64 range".into())),
+            _ => Ok(ConstVal::U64(*n)),
+        },
+        GExprKind::TypedInt { value, ty } => match ty {
+            GType::U64 => u64::try_from(*value)
+                .map(ConstVal::U64)
+                .map_err(|_| ConstEvalErr::Trap("integer out of u64 range".into())),
+            GType::I32 => i32::try_from(*value)
+                .map(ConstVal::I32)
+                .map_err(|_| ConstEvalErr::Trap("integer out of i32 range".into())),
+            GType::I64 => i64::try_from(*value)
+                .map(ConstVal::I64)
+                .map_err(|_| ConstEvalErr::Trap("integer out of i64 range".into())),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        GExprKind::UnaryNot(inner) => match eval_const_expr(inner, self_val, Some(&GType::Bool))? {
+            ConstVal::Bool(b) => Ok(ConstVal::Bool(!b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        GExprKind::UnaryNeg(inner) => {
+            if let GExprKind::Int(n) = inner.kind {
+                return match expected {
+                    Some(GType::I32) => {
+                        if n == (i32::MAX as u64) + 1 {
+                            Ok(ConstVal::I32(i32::MIN))
+                        } else {
+                            i32::try_from(n)
+                                .map(|v| ConstVal::I32(-v))
+                                .map_err(|_| ConstEvalErr::Trap("i32 negation overflow".into()))
+                        }
+                    }
+                    _ => {
+                        if n == (i64::MAX as u64) + 1 {
+                            Ok(ConstVal::I64(i64::MIN))
+                        } else {
+                            i64::try_from(n)
+                                .map(|v| ConstVal::I64(-v))
+                                .map_err(|_| ConstEvalErr::Trap("i64 negation overflow".into()))
+                        }
+                    }
+                };
+            }
+            match eval_const_expr(inner, self_val, expected)? {
+                ConstVal::I32(v) => v
+                    .checked_neg()
+                    .map(ConstVal::I32)
+                    .ok_or_else(|| ConstEvalErr::Trap("i32 negation overflow".into())),
+                ConstVal::I64(v) => v
+                    .checked_neg()
+                    .map(ConstVal::I64)
+                    .ok_or_else(|| ConstEvalErr::Trap("i64 negation overflow".into())),
+                _ => Err(ConstEvalErr::NonConst),
+            }
+        }
+        GExprKind::Cast { expr: inner, target } => {
+            let v = eval_const_expr(inner, self_val, None)?;
+            match (v, target) {
+                (ConstVal::U64(n), GType::U64) => Ok(ConstVal::U64(n)),
+                (ConstVal::U64(n), GType::I64) => Ok(ConstVal::I64(n as i64)),
+                (ConstVal::U64(n), GType::I32) => Ok(ConstVal::I32(n as i32)),
+                (ConstVal::I64(n), GType::U64) => Ok(ConstVal::U64(n as u64)),
+                (ConstVal::I64(n), GType::I64) => Ok(ConstVal::I64(n)),
+                (ConstVal::I64(n), GType::I32) => Ok(ConstVal::I32(n as i32)),
+                (ConstVal::I32(n), GType::U64) => Ok(ConstVal::U64(n as u64)),
+                (ConstVal::I32(n), GType::I64) => Ok(ConstVal::I64(n as i64)),
+                (ConstVal::I32(n), GType::I32) => Ok(ConstVal::I32(n)),
+                _ => Err(ConstEvalErr::NonConst),
+            }
+        }
+        GExprKind::BinOp { op, left, right } => match op {
+            BinOp::And => {
+                let ConstVal::Bool(l) = eval_const_expr(left, self_val, Some(&GType::Bool))? else {
+                    return Err(ConstEvalErr::NonConst);
+                };
+                if !l {
+                    return Ok(ConstVal::Bool(false));
+                }
+                eval_const_expr(right, self_val, Some(&GType::Bool))
+            }
+            BinOp::Or => {
+                let ConstVal::Bool(l) = eval_const_expr(left, self_val, Some(&GType::Bool))? else {
+                    return Err(ConstEvalErr::NonConst);
+                };
+                if l {
+                    return Ok(ConstVal::Bool(true));
+                }
+                eval_const_expr(right, self_val, Some(&GType::Bool))
+            }
+            _ => {
+                let (lv, rv) = if is_untyped_int_expr(left) && !is_untyped_int_expr(right) {
+                    let r = eval_const_expr(right, self_val, expected)?;
+                    let rty = const_val_type(&r);
+                    let l = eval_const_expr(left, self_val, rty.as_ref())?;
+                    (l, r)
+                } else {
+                    let l = eval_const_expr(left, self_val, expected)?;
+                    let lty = const_val_type(&l);
+                    let r = eval_const_expr(right, self_val, lty.as_ref())?;
+                    (l, r)
+                };
+                eval_const_binop(*op, lv, rv)
+            }
+        },
+        GExprKind::MethodCall { recv, method, args, .. } => {
+            let rv = eval_const_expr(recv, self_val, None)?;
+            match (rv, method.as_str()) {
+                (ConstVal::Str(s), "len") if args.is_empty() => Ok(ConstVal::U64(s.len() as u64)),
+                (ConstVal::Str(s), "is_empty") if args.is_empty() => {
+                    Ok(ConstVal::Bool(s.is_empty()))
+                }
+                (ConstVal::Str(s), "contains") if args.len() == 1 => {
+                    let ConstVal::Str(p) = eval_const_expr(&args[0], self_val, Some(&GType::Str))?
+                    else {
+                        return Err(ConstEvalErr::NonConst);
+                    };
+                    Ok(ConstVal::Bool(s.contains(p.as_str())))
+                }
+                (ConstVal::Str(s), "starts_with") if args.len() == 1 => {
+                    let ConstVal::Str(p) = eval_const_expr(&args[0], self_val, Some(&GType::Str))?
+                    else {
+                        return Err(ConstEvalErr::NonConst);
+                    };
+                    Ok(ConstVal::Bool(s.starts_with(p.as_str())))
+                }
+                (ConstVal::Str(s), "ends_with") if args.len() == 1 => {
+                    let ConstVal::Str(p) = eval_const_expr(&args[0], self_val, Some(&GType::Str))?
+                    else {
+                        return Err(ConstEvalErr::NonConst);
+                    };
+                    Ok(ConstVal::Bool(s.ends_with(p.as_str())))
+                }
+                (ConstVal::Bytes(b), "len") if args.is_empty() => Ok(ConstVal::U64(b.len() as u64)),
+                (ConstVal::Bytes(b), "is_empty") if args.is_empty() => {
+                    Ok(ConstVal::Bool(b.is_empty()))
+                }
+                (ConstVal::EmptyVec, "len") if args.is_empty() => Ok(ConstVal::U64(0)),
+                (ConstVal::EmptyVec, "is_empty") if args.is_empty() => Ok(ConstVal::Bool(true)),
+                _ => Err(ConstEvalErr::NonConst),
+            }
+        }
+        _ => Err(ConstEvalErr::NonConst),
+    }
+}
+
+fn const_val_type(v: &ConstVal) -> Option<GType> {
+    match v {
+        ConstVal::U64(_) => Some(GType::U64),
+        ConstVal::I32(_) => Some(GType::I32),
+        ConstVal::I64(_) => Some(GType::I64),
+        ConstVal::Bool(_) => Some(GType::Bool),
+        ConstVal::Str(_) => Some(GType::String),
+        ConstVal::Bytes(_) => Some(GType::Bytes),
+        ConstVal::EmptyVec => None,
+    }
+}
+
+fn eval_const_binop(op: BinOp, l: ConstVal, r: ConstVal) -> Result<ConstVal, ConstEvalErr> {
+    match (l, r) {
+        (ConstVal::U64(a), ConstVal::U64(b)) => match op {
+            BinOp::Add => a
+                .checked_add(b)
+                .map(ConstVal::U64)
+                .ok_or_else(|| ConstEvalErr::Trap("u64 addition overflow".into())),
+            BinOp::Sub => a
+                .checked_sub(b)
+                .map(ConstVal::U64)
+                .ok_or_else(|| ConstEvalErr::Trap("u64 subtraction underflow".into())),
+            BinOp::Mul => a
+                .checked_mul(b)
+                .map(ConstVal::U64)
+                .ok_or_else(|| ConstEvalErr::Trap("u64 multiplication overflow".into())),
+            BinOp::Div => a
+                .checked_div(b)
+                .map(ConstVal::U64)
+                .ok_or_else(|| ConstEvalErr::Trap("division by zero".into())),
+            BinOp::Rem => a
+                .checked_rem(b)
+                .map(ConstVal::U64)
+                .ok_or_else(|| ConstEvalErr::Trap("remainder by zero".into())),
+            BinOp::BitXor => Ok(ConstVal::U64(a ^ b)),
+            BinOp::Shl => {
+                if b >= 64 {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::U64(a << b))
+                }
+            }
+            BinOp::Shr => {
+                if b >= 64 {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::U64(a >> b))
+                }
+            }
+            BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+            BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+            BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+            BinOp::Le => Ok(ConstVal::Bool(a <= b)),
+            BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+            BinOp::Ge => Ok(ConstVal::Bool(a >= b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        (ConstVal::I32(a), ConstVal::I32(b)) => match op {
+            BinOp::Add => a
+                .checked_add(b)
+                .map(ConstVal::I32)
+                .ok_or_else(|| ConstEvalErr::Trap("i32 addition overflow".into())),
+            BinOp::Sub => a
+                .checked_sub(b)
+                .map(ConstVal::I32)
+                .ok_or_else(|| ConstEvalErr::Trap("i32 subtraction overflow".into())),
+            BinOp::Mul => a
+                .checked_mul(b)
+                .map(ConstVal::I32)
+                .ok_or_else(|| ConstEvalErr::Trap("i32 multiplication overflow".into())),
+            BinOp::Div => a
+                .checked_div(b)
+                .map(ConstVal::I32)
+                .ok_or_else(|| ConstEvalErr::Trap("i32 division overflow/zero".into())),
+            BinOp::Rem => a
+                .checked_rem(b)
+                .map(ConstVal::I32)
+                .ok_or_else(|| ConstEvalErr::Trap("i32 remainder overflow/zero".into())),
+            BinOp::BitXor => Ok(ConstVal::I32(a ^ b)),
+            BinOp::Shl => {
+                if !(0..32).contains(&b) {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::I32(a << b))
+                }
+            }
+            BinOp::Shr => {
+                if !(0..32).contains(&b) {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::I32(a >> b))
+                }
+            }
+            BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+            BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+            BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+            BinOp::Le => Ok(ConstVal::Bool(a <= b)),
+            BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+            BinOp::Ge => Ok(ConstVal::Bool(a >= b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        (ConstVal::I64(a), ConstVal::I64(b)) => match op {
+            BinOp::Add => a
+                .checked_add(b)
+                .map(ConstVal::I64)
+                .ok_or_else(|| ConstEvalErr::Trap("i64 addition overflow".into())),
+            BinOp::Sub => a
+                .checked_sub(b)
+                .map(ConstVal::I64)
+                .ok_or_else(|| ConstEvalErr::Trap("i64 subtraction overflow".into())),
+            BinOp::Mul => a
+                .checked_mul(b)
+                .map(ConstVal::I64)
+                .ok_or_else(|| ConstEvalErr::Trap("i64 multiplication overflow".into())),
+            BinOp::Div => a
+                .checked_div(b)
+                .map(ConstVal::I64)
+                .ok_or_else(|| ConstEvalErr::Trap("i64 division overflow/zero".into())),
+            BinOp::Rem => a
+                .checked_rem(b)
+                .map(ConstVal::I64)
+                .ok_or_else(|| ConstEvalErr::Trap("i64 remainder overflow/zero".into())),
+            BinOp::BitXor => Ok(ConstVal::I64(a ^ b)),
+            BinOp::Shl => {
+                if !(0..64).contains(&b) {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::I64(a << b))
+                }
+            }
+            BinOp::Shr => {
+                if !(0..64).contains(&b) {
+                    Err(ConstEvalErr::Trap("shift overflow".into()))
+                } else {
+                    Ok(ConstVal::I64(a >> b))
+                }
+            }
+            BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+            BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+            BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+            BinOp::Le => Ok(ConstVal::Bool(a <= b)),
+            BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+            BinOp::Ge => Ok(ConstVal::Bool(a >= b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+            BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+            BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        (ConstVal::Str(a), ConstVal::Str(b)) => match op {
+            BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+            BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+            _ => Err(ConstEvalErr::NonConst),
+        },
+        _ => Err(ConstEvalErr::NonConst),
     }
 }

@@ -7,8 +7,11 @@ mod async_emit;
 mod async_gen;
 mod async_gen_check;
 mod async_gen_emit;
+pub mod cache;
 mod check;
 pub mod compat;
+pub mod diag;
+pub use diag::{Diagnostic, MAX_ERRORS, Severity, TextEdit, format_diagnostics_terminal};
 mod comptime;
 mod ct_budget;
 pub mod doc;
@@ -22,11 +25,16 @@ mod generics_check;
 mod generics_emit;
 mod generics_opt;
 pub mod interp;
+pub mod sched;
+pub mod profile;
+mod singularity;
 pub(crate) mod stdlib;
 pub(crate) mod stdlib_emit;
+pub mod testing;
 pub mod toolchain;
 pub mod upgrade;
 pub mod vet;
+pub use generics_emit::EmitOptions;
 pub use generics_opt::OptStats;
 mod impl_trait;
 mod impl_trait_check;
@@ -38,10 +46,37 @@ mod lines;
 use lines::LinePipeline;
 pub mod lsp;
 pub mod modules;
+pub mod query;
 pub use modules::{
-    ModuleDiagnostic, ResolvedProject, compile_modules, compile_modules_unoptimized,
-    compile_project, compile_project_unoptimized, generate_lockfile, resolve_manifest,
+    Manifest, ModuleDiagnostic, ResolvedProject, check_project_all, compile_modules,
+    compile_modules_unoptimized, compile_project, compile_project_unoptimized, generate_lockfile,
+    resolve_manifest,
 };
+pub use stdlib::{Capability, STD_MODULES};
+
+/// Canonical list of user-facing CLI subcommands (drift-tested against `skills/blazar/SKILL.md`).
+pub const CLI_SUBCOMMANDS: &[&str] = &[
+    "version",
+    "upgrade",
+    "init",
+    "fix",
+    "doc",
+    "build",
+    "run",
+    "test",
+    "bench",
+    "profile",
+    "mod tidy",
+    "vet",
+    "lsp",
+    "fmt",
+    "check",
+    "check-project",
+    "emit",
+    "emit-tokio",
+    "emit-project",
+    "lock-project",
+];
 mod parser;
 mod soa_check;
 mod soa_emit;
@@ -71,29 +106,6 @@ enum SoaBody {
         first: String,
         second: String,
     },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Diagnostic {
-    pub code: &'static str,
-    pub line: usize,
-    pub message: String,
-}
-
-impl std::fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "line {}: {}: {}", self.line, self.code, self.message)
-    }
-}
-
-impl Diagnostic {
-    fn new(code: &'static str, line: usize, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            line,
-            message: message.into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +289,129 @@ pub fn compile_with_token_and_opt(
     Ok((emit::rust(&checked, token), stats))
 }
 
+/// Check a single source string and collect up to `MAX_ERRORS` diagnostics.
+pub fn check_source_all(source: &str) -> Result<String, Vec<Diagnostic>> {
+    let program = parser::parse_all(source)?;
+    let mut checked = check::verify_all(program)?;
+    let _ = checked.optimize_mono();
+    Ok(emit::rust(&checked, TokenBinding::Fixture))
+}
+
+pub(crate) fn check_source_with_caps_all(
+    source: &str,
+    pkg_name: &str,
+    file: &str,
+    caps: Option<std::collections::BTreeSet<Capability>>,
+    token: TokenBinding,
+    optimize: bool,
+) -> Result<(String, OptStats), Vec<Diagnostic>> {
+    let mut program = parser::parse_all(source)?;
+    let total_lines = source.lines().count().max(1);
+    program.generics.cap_spans.push(generics::CapLineSpan {
+        start_line: 1,
+        end_line: total_lines + 1,
+        pkg_name: pkg_name.to_string(),
+        mod_id: pkg_name.to_string(),
+        file: file.to_string(),
+        allowed_caps: caps,
+        visible_fns: None,
+        visible_pkgs: None,
+    });
+    let mut checked = check::verify_all(program)?;
+    let stats = if optimize {
+        checked.optimize_mono()
+    } else {
+        OptStats::default()
+    };
+    Ok((emit::rust(&checked, token), stats))
+}
+
+/// Check a single `.blz` file while enforcing any enclosing `blazar.toml` capability ceiling,
+/// collecting up to `MAX_ERRORS` diagnostics.
+pub fn check_file_all(
+    path: &std::path::Path,
+    source: &str,
+) -> Result<String, Vec<ModuleDiagnostic>> {
+    let file_str = path.display().to_string();
+    if let Some(manifest_path) = modules::find_enclosing_manifest(path) {
+        let m = modules::parse_manifest(&manifest_path).map_err(|d| vec![d])?;
+        if m.profile.as_deref() == Some("core") {
+            let ds = compat::check_core_profile_diagnostics(source, &m.features);
+            if !ds.is_empty() {
+                return Err(ds
+                    .into_iter()
+                    .map(|d| ModuleDiagnostic::from_compiler(&file_str, d))
+                    .collect());
+            }
+        }
+        check_source_with_caps_all(
+            source,
+            &m.name,
+            &file_str,
+            m.caps,
+            TokenBinding::Fixture,
+            true,
+        )
+        .map(|(rs, _)| rs)
+        .map_err(|ds| {
+            ds.into_iter()
+                .map(|d| ModuleDiagnostic::from_compiler(file_str.clone(), d))
+                .collect()
+        })
+    } else {
+        check_source_all(source).map_err(|ds| {
+            ds.into_iter()
+                .map(|d| ModuleDiagnostic::from_compiler(file_str.clone(), d))
+                .collect()
+        })
+    }
+}
+
+/// Compile a single `.blz` file while automatically enforcing any enclosing `blazar.toml`
+/// capability ceiling (`E-CAP-001`) and failing closed on malformed manifests.
+pub fn compile_file_with_token_and_opt(
+    path: &std::path::Path,
+    source: &str,
+    token: TokenBinding,
+    optimize: bool,
+) -> Result<(String, OptStats), ModuleDiagnostic> {
+    compile_file_with_emit_options(path, source, token, optimize, EmitOptions::default())
+}
+
+pub fn compile_file_with_emit_options(
+    path: &std::path::Path,
+    source: &str,
+    token: TokenBinding,
+    optimize: bool,
+    emit_opts: EmitOptions,
+) -> Result<(String, OptStats), ModuleDiagnostic> {
+    let mut program = parser::parse(source)
+        .map_err(|d| ModuleDiagnostic::from_compiler(path.display().to_string(), d))?;
+    if let Some(manifest_path) = modules::find_enclosing_manifest(path) {
+        let m = modules::parse_manifest(&manifest_path)?;
+        let total_lines = source.lines().count().max(1);
+        program.generics.cap_spans.push(generics::CapLineSpan {
+            start_line: 1,
+            end_line: total_lines + 1,
+            pkg_name: m.name.clone(),
+            mod_id: m.name,
+            file: path.display().to_string(),
+            allowed_caps: m.caps,
+            visible_fns: None,
+            visible_pkgs: None,
+        });
+    }
+    let mut checked = check::verify(program)
+        .map_err(|d| ModuleDiagnostic::from_compiler(path.display().to_string(), d))?;
+    let stats = if optimize {
+        checked.optimize_mono()
+    } else {
+        OptStats::default()
+    };
+    let rs = emit::rust_program_with_options(checked.program(), token, emit_opts);
+    Ok((rs, stats))
+}
+
 pub(crate) fn check_program_source(source: &str) -> Result<Program, Diagnostic> {
     let program = parser::parse(source)?;
     let mut checked = check::verify(program)?;
@@ -284,19 +419,59 @@ pub(crate) fn check_program_source(source: &str) -> Result<Program, Diagnostic> 
     Ok(checked.into_program())
 }
 
-pub(crate) fn check_linked_unit(
+pub(crate) fn check_program_source_with_caps(
+    source: &str,
+    pkg_name: &str,
+    file: &str,
+    caps: Option<std::collections::BTreeSet<Capability>>,
+) -> Result<Program, Diagnostic> {
+    let mut program = parser::parse(source)?;
+    let total_lines = source.lines().count().max(1);
+    program.generics.cap_spans.push(generics::CapLineSpan {
+        start_line: 1,
+        end_line: total_lines + 1,
+        pkg_name: pkg_name.to_string(),
+        mod_id: pkg_name.to_string(),
+        file: file.to_string(),
+        allowed_caps: caps,
+        visible_fns: None,
+        visible_pkgs: None,
+    });
+    let mut checked = check::verify(program)?;
+    let _ = checked.optimize_mono();
+    Ok(checked.into_program())
+}
+
+pub(crate) fn check_linked_unit_all(
     source: &str,
     struct_field_vis: std::collections::HashMap<
         String,
         (String, std::collections::HashMap<String, bool>),
     >,
     fn_owner_mod: std::collections::HashMap<String, String>,
+    cap_spans: Vec<generics::CapLineSpan>,
     optimize: bool,
-) -> Result<Program, Diagnostic> {
-    let mut program = parser::parse_linked_unit(source)?;
+) -> Result<Program, Vec<Diagnostic>> {
+    check_linked_unit_with_stubs_all(source, struct_field_vis, fn_owner_mod, cap_spans, 0, optimize)
+}
+
+pub(crate) fn check_linked_unit_with_stubs_all(
+    source: &str,
+    struct_field_vis: std::collections::HashMap<
+        String,
+        (String, std::collections::HashMap<String, bool>),
+    >,
+    fn_owner_mod: std::collections::HashMap<String, String>,
+    cap_spans: Vec<generics::CapLineSpan>,
+    stub_only_before_line: usize,
+    optimize: bool,
+) -> Result<Program, Vec<Diagnostic>> {
+    let mut program = parser::parse_linked_unit_all(source)?;
     program.generics.struct_field_vis = struct_field_vis;
     program.generics.fn_owner_mod = fn_owner_mod;
-    let mut checked = check::verify(program)?;
+    program.generics.cap_spans = cap_spans;
+    program.generics.stub_only_before_line = stub_only_before_line;
+    let mut checked = check::verify_all(program)?;
     if optimize {
         let _ = checked.optimize_mono();
     }
@@ -305,9 +480,17 @@ pub(crate) fn check_linked_unit(
 
 pub(crate) fn check_program_path(path: &std::path::Path) -> Result<Program, String> {
     if path.file_name().and_then(|n| n.to_str()) == Some("blazar.toml") {
-        modules::check_project_program(path)
-            .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message))
-    } else {
+        return modules::check_project_program(path)
+            .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message));
+    }
+    let enclosing = modules::find_enclosing_manifest(path);
+    if let Some(manifest_path) = &enclosing {
+        let m = modules::parse_manifest(manifest_path)
+            .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message))?;
+        if modules::path_matches_manifest_entry(path, manifest_path, &m.entry) {
+            return modules::check_project_program(manifest_path)
+                .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message));
+        }
         let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let has_mod_or_use = src.lines().any(|l| {
             let t = l.trim_start();
@@ -317,25 +500,65 @@ pub(crate) fn check_program_path(path: &std::path::Path) -> Result<Program, Stri
                 || (t.starts_with("use ") && !t.starts_with("use std::"))
         });
         if has_mod_or_use {
-            modules::check_project_program(path)
-                .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message))
-        } else {
-            check_program_source(&src)
-                .map_err(|d| format!("{}:{}: {}: {}", path.display(), d.line, d.code, d.message))
+            return modules::check_project_program(path)
+                .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message));
         }
+        return check_program_source_with_caps(&src, &m.name, &path.display().to_string(), m.caps)
+            .map_err(|d| format!("{}:{}: {}: {}", path.display(), d.line, d.code, d.message));
     }
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let has_mod_or_use = src.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("mod ")
+            || t.starts_with("pub mod ")
+            || t.starts_with("pub use ")
+            || (t.starts_with("use ") && !t.starts_with("use std::"))
+    });
+    if has_mod_or_use {
+        modules::check_project_program(path)
+            .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message))
+    } else {
+        check_program_source(&src)
+            .map_err(|d| format!("{}:{}: {}: {}", path.display(), d.line, d.code, d.message))
+    }
+}
+
+pub(crate) fn self_profile_single_source(
+    source: &str,
+) -> Result<(u128, u128, u128, u128, String), String> {
+    let t0 = std::time::Instant::now();
+    let program = parser::parse(source).map_err(|d| d.to_string())?;
+    let parse_us = t0.elapsed().as_micros();
+
+    let t1 = std::time::Instant::now();
+    let mut checked = check::verify(program).map_err(|d| d.to_string())?;
+    let check_us = t1.elapsed().as_micros();
+
+    let t2 = std::time::Instant::now();
+    let _ = checked.optimize_mono();
+    let opt_us = t2.elapsed().as_micros();
+
+    let t3 = std::time::Instant::now();
+    let emitted = emit::rust(&checked, TokenBinding::Fixture);
+    let emit_us = t3.elapsed().as_micros();
+
+    Ok((parse_us, check_us, opt_us, emit_us, emitted))
 }
 
 pub(crate) fn emit_checked_program(program: &Program) -> String {
     emit::rust_program(program, TokenBinding::Fixture, false)
 }
 
-pub(crate) fn emit_checked_program_with_tests(program: &Program) -> String {
-    emit::rust_program(program, TokenBinding::Fixture, true)
-}
-
 pub(crate) fn emit_checked_program_with_benches(program: &Program) -> String {
     emit::rust_program_with_benches(program, TokenBinding::Fixture)
+}
+
+pub(crate) fn emit_checked_program_with_options(program: &Program, opts: EmitOptions) -> String {
+    emit::rust_program_with_options(program, TokenBinding::Fixture, opts)
+}
+
+pub(crate) fn program_has_budgets(program: &Program) -> bool {
+    generics_emit::mono_has_budgets(&program.generics.mono)
 }
 
 pub fn compile_guided(source: &str, token: TokenBinding, choice: &str) -> Result<String, String> {

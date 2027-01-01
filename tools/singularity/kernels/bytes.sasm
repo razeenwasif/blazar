@@ -1,0 +1,25 @@
+// Byte kernels. Each says what happens to one byte; the tuner decides the rest.
+
+kernel find_byte(p: ptr, n: len, needle: byte) -> len reads page {
+    scan v in p[n] {
+        exit first v == needle
+    }
+    ret n
+}
+
+kernel count_byte(p: ptr, n: len, needle: byte) -> len reads page {
+    scan v in p[n] {
+        tally v == needle
+    }
+    ret tally
+}
+
+// The first byte a JSON string can't hold as it is: a quote, a backslash or
+// a control character.
+kernel find_json_escape(p: ptr, n: len) -> len reads page {
+    scan v in p[n] {
+        let special = v == '"' | v == '\' | v < 0x20
+        exit first special
+    }
+    ret n
+}

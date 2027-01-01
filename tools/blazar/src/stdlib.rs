@@ -4,6 +4,7 @@
 //! Single source of truth for static signatures (`generics_check`), built-in
 //! interpreter execution (`interp`), and conditional safe Rust 2024 emission (`stdlib_emit`).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -15,8 +16,79 @@ use crate::generics::GType;
 use crate::interp::Value;
 use crate::json::JsonValue;
 
-pub(crate) const STD_MODULES: &[&str] = &[
-    "json", "fs", "path", "time", "env", "crypto", "log", "net", "http", "cli", "sync",
+/// Closed capability vocabulary for `blazar.toml` `[package].caps = [...]` ceilings (T1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capability {
+    Fs,
+    Net,
+    Env,
+    Clock,
+    Stdout,
+    Threads,
+}
+
+impl Capability {
+    pub const ALL: &'static [Capability] = &[
+        Capability::Fs,
+        Capability::Net,
+        Capability::Env,
+        Capability::Clock,
+        Capability::Stdout,
+        Capability::Threads,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "fs" => Some(Self::Fs),
+            "net" => Some(Self::Net),
+            "env" => Some(Self::Env),
+            "clock" => Some(Self::Clock),
+            "stdout" => Some(Self::Stdout),
+            "threads" => Some(Self::Threads),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fs => "fs",
+            Self::Net => "net",
+            Self::Env => "env",
+            Self::Clock => "clock",
+            Self::Stdout => "stdout",
+            Self::Threads => "threads",
+        }
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub(crate) fn format_caps(caps: &BTreeSet<Capability>) -> String {
+    caps.iter()
+        .map(|c| c.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn std_module_required_cap(module: &str) -> Option<Capability> {
+    match module {
+        "fs" => Some(Capability::Fs),
+        "net" | "http" => Some(Capability::Net),
+        "env" | "cli" => Some(Capability::Env),
+        "time" => Some(Capability::Clock),
+        "log" => Some(Capability::Stdout),
+        "sync" => Some(Capability::Threads),
+        // Always pure: json, path, crypto
+        _ => None,
+    }
+}
+
+pub const STD_MODULES: &[&str] = &[
+    "json", "fs", "path", "time", "env", "crypto", "log", "net", "http", "cli", "sync", "testing",
 ];
 
 pub(crate) fn is_std_module(name: &str) -> bool {
@@ -50,6 +122,7 @@ impl StdParam {
 pub(crate) struct StdFnSig {
     pub(crate) params: Vec<StdParam>,
     pub(crate) ret: GType,
+    pub(crate) required_cap: Option<Capability>,
 }
 
 fn res_ty(ok: GType) -> GType {
@@ -58,7 +131,14 @@ fn res_ty(ok: GType) -> GType {
 
 pub(crate) fn lookup_std_fn(module: &str, func: &str) -> Option<StdFnSig> {
     use StdParam::{Exact, StrLike};
-    let sig = |params: Vec<StdParam>, ret: GType| Some(StdFnSig { params, ret });
+    let required_cap = std_module_required_cap(module);
+    let sig = |params: Vec<StdParam>, ret: GType| {
+        Some(StdFnSig {
+            params,
+            ret,
+            required_cap,
+        })
+    };
     match (module, func) {
         // std::json
         ("json", "is_valid") => sig(vec![StrLike], GType::Bool),
@@ -164,6 +244,34 @@ pub(crate) fn lookup_std_fn(module: &str, func: &str) -> Option<StdFnSig> {
         // std::sync
         ("sync", "available_parallelism") => sig(vec![], GType::U64),
         ("sync", "yield_now") => sig(vec![], GType::Unit),
+
+        // std::testing (always pure; allowed under `caps = []`)
+        ("testing", "tape_u64") => sig(vec![], GType::U64),
+        ("testing", "tape_i64") => sig(vec![], GType::I64),
+        ("testing", "tape_bool") => sig(vec![], GType::Bool),
+        ("testing", "tape_range") => sig(vec![Exact(GType::U64), Exact(GType::U64)], GType::U64),
+        ("testing", "tape_bytes") => sig(vec![Exact(GType::U64)], GType::Bytes),
+        ("testing", "tape_ascii_str") => sig(vec![Exact(GType::U64)], GType::String),
+        ("testing", "tape_load_token") => sig(vec![StrLike], res_ty(GType::Unit)),
+        ("testing", "tape_load_seed") => sig(vec![Exact(GType::U64)], GType::Unit),
+        ("testing", "tape_token") => sig(vec![], GType::String),
+        ("testing", "model_new") => sig(
+            vec![StrLike, Exact(GType::U64), Exact(GType::U64)],
+            GType::U64,
+        ),
+        ("testing", "model_pop") => sig(
+            vec![Exact(GType::U64)],
+            GType::Option(Box::new(GType::String)),
+        ),
+        ("testing", "model_push") => sig(vec![Exact(GType::U64), StrLike, StrLike], GType::Bool),
+        ("testing", "model_depth") => sig(vec![Exact(GType::U64)], GType::U64),
+        ("testing", "model_visited") => sig(vec![Exact(GType::U64)], GType::U64),
+        ("testing", "model_trace") => sig(
+            vec![Exact(GType::U64)],
+            GType::Vec(Box::new(GType::String)),
+        ),
+        ("testing", "model_truncated") => sig(vec![Exact(GType::U64)], GType::Bool),
+        ("testing", "model_fail") => sig(vec![Exact(GType::U64), StrLike], GType::Unit),
         _ => None,
     }
 }
@@ -478,6 +586,7 @@ pub(crate) fn eval_std_call(module: &str, func: &str, args: &[Value]) -> Result<
         "http" => eval_std_http(func, args),
         "cli" => eval_std_cli(func, args),
         "sync" => eval_std_sync(func, args),
+        "testing" => crate::testing::eval_std_testing(func, args),
         _ => Err(format!("unknown std module `std::{module}`")),
     }
 }
@@ -827,8 +936,12 @@ std::thread_local! {
     static INTERP_CLI_ARGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn set_interp_cli_args(args: Option<Vec<String>>) {
+pub fn set_interp_cli_args(args: Option<Vec<String>>) {
     INTERP_CLI_ARGS.with(|slot| *slot.borrow_mut() = args);
+}
+
+pub(crate) fn snapshot_interp_cli_args() -> Option<Vec<String>> {
+    INTERP_CLI_ARGS.with(|slot| slot.borrow().clone())
 }
 
 fn current_cli_args() -> Vec<String> {

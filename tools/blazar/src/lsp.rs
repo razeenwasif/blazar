@@ -1,21 +1,19 @@
 //! Zero-dependency stdio JSON-RPC 2.0 Language Server Protocol (LSP) server for Blazar.
 //! `#![forbid(unsafe_code)]`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 
 use crate::fmt::format_source;
 use crate::json::{self, JsonValue};
+use crate::query::{QueryDb, QueryStats, normalize_path};
 use crate::symbols::{self, CompletionItem, DocumentSymbolInfo, Position, Range, utf16_col};
 
 pub const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
-const MAX_SCAN_FILES: usize = 128;
-const MAX_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 enum ReadFrameError {
@@ -30,11 +28,27 @@ pub struct LspServer {
     initialized: bool,
     shutdown_requested: bool,
     open_docs: HashMap<PathBuf, String>,
+    query_db: QueryDb,
 }
 
 impl LspServer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Snapshot of tracked query counters for this LSP session.
+    pub fn query_stats(&self) -> QueryStats {
+        self.query_db.stats()
+    }
+
+    /// Reset tracked query counters without discarding cached query memos.
+    pub fn reset_query_stats(&mut self) {
+        self.query_db.reset_stats();
+    }
+
+    /// Direct mutable access to the session's tracked [`QueryDb`].
+    pub fn query_db_mut(&mut self) -> &mut QueryDb {
+        &mut self.query_db
     }
 
     /// Run the LSP server over standard input and standard output.
@@ -125,6 +139,7 @@ impl LspServer {
                 Ok(Ok(())) => {}
                 Ok(Err(io_err)) => return Err(io_err),
                 Err(_) => {
+                    self.query_db.clear_active_stack();
                     if let Some(req_id) = id {
                         write_message(
                             writer,
@@ -174,6 +189,8 @@ impl LspServer {
                     && let Some(path) = uri_to_path(uri)
                 {
                     self.open_docs.insert(path.clone(), text.to_string());
+                    self.query_db.set_overlay(&path, text);
+                    self.query_db.refresh_from_disk();
                     self.publish_diagnostics(writer, uri, &path, text)?;
                 }
                 Ok(())
@@ -194,7 +211,10 @@ impl LspServer {
                         && let Some(path) = uri_to_path(uri)
                     {
                         self.open_docs.insert(path.clone(), text.to_string());
+                        self.query_db.set_overlay(&path, text);
+                        self.query_db.refresh_from_disk();
                         self.publish_diagnostics(writer, uri, &path, text)?;
+                        self.republish_other_open_docs(writer, &path)?;
                     }
                 }
                 Ok(())
@@ -209,10 +229,13 @@ impl LspServer {
                 {
                     if let Some(text) = p.get("text").and_then(JsonValue::as_str) {
                         self.open_docs.insert(path.clone(), text.to_string());
+                        self.query_db.set_overlay(&path, text);
                     }
+                    self.query_db.refresh_from_disk();
                     if let Some(text) = self.open_docs.get(&path).cloned() {
                         self.publish_diagnostics(writer, uri, &path, &text)?;
                     }
+                    self.republish_other_open_docs(writer, &path)?;
                 }
                 Ok(())
             }
@@ -222,8 +245,10 @@ impl LspServer {
                     .and_then(|td| td.get("uri"))
                     .and_then(JsonValue::as_str)
                 {
-                    if let Some(path) = uri_to_path(uri) {
-                        self.open_docs.remove(&path);
+                    let closed_path = uri_to_path(uri);
+                    if let Some(path) = &closed_path {
+                        self.open_docs.remove(path);
+                        self.query_db.clear_overlay(path);
                     }
                     let notif = notification(
                         "textDocument/publishDiagnostics",
@@ -233,6 +258,9 @@ impl LspServer {
                         ]),
                     );
                     write_message(writer, &notif)?;
+                    if let Some(path) = &closed_path {
+                        self.republish_other_open_docs(writer, path)?;
+                    }
                 }
                 Ok(())
             }
@@ -308,14 +336,33 @@ impl LspServer {
         }
     }
 
+    fn republish_other_open_docs<W: Write>(
+        &mut self,
+        writer: &mut W,
+        skip_path: &Path,
+    ) -> io::Result<()> {
+        let mut others: Vec<(PathBuf, String)> = self
+            .open_docs
+            .iter()
+            .filter(|(p, _)| p.as_path() != skip_path)
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect();
+        others.sort_by(|a, b| a.0.cmp(&b.0));
+        for (other_path, other_text) in others {
+            let other_uri = path_to_uri(&other_path);
+            self.publish_diagnostics(writer, &other_uri, &other_path, &other_text)?;
+        }
+        Ok(())
+    }
+
     fn publish_diagnostics<W: Write>(
-        &self,
+        &mut self,
         writer: &mut W,
         uri: &str,
         path: &Path,
         text: &str,
     ) -> io::Result<()> {
-        let diags = compute_diagnostics(path, text, &self.open_docs);
+        let diags = self.compute_diagnostics(path, text);
         let notif = notification(
             "textDocument/publishDiagnostics",
             JsonValue::from_obj([
@@ -324,6 +371,65 @@ impl LspServer {
             ]),
         );
         write_message(writer, &notif)
+    }
+
+    fn compute_diagnostics(&mut self, path: &Path, text: &str) -> Vec<JsonValue> {
+        let errors = self.document_errors(path);
+        if errors.is_empty() {
+            return vet_warnings_to_json(path, text);
+        }
+        errors
+            .into_iter()
+            .map(|d| {
+                let message = match &d.help {
+                    Some(h) => format!("{}\nhelp: {h}", d.message),
+                    None => d.message.clone(),
+                };
+                JsonValue::from_obj([
+                    ("range", range_to_json(diagnostic_range(text, &d))),
+                    ("severity", JsonValue::Int(1)),
+                    ("code", JsonValue::from(d.code)),
+                    ("source", JsonValue::from("blazar")),
+                    ("message", JsonValue::from(message)),
+                ])
+            })
+            .collect()
+    }
+
+    // Keep file identity through publication and code actions. Never retarget a
+    // dependency edit to a same-named file in the active package.
+    fn document_errors(&mut self, path: &Path) -> Vec<crate::ModuleDiagnostic> {
+        let norm = normalize_path(path);
+        let norm_str = norm.display().to_string();
+        let active = self.query_db.check_module(&norm);
+        let raw_errors = if !active.is_ok() {
+            active.diagnostics.clone()
+        } else {
+            let mut dep_errors = Vec::new();
+            for dep_path in &active.imported_paths {
+                let dep_checked = self.query_db.check_module(dep_path);
+                if !dep_checked.is_ok() {
+                    dep_errors.extend(dep_checked.diagnostics.iter().cloned());
+                    break;
+                }
+            }
+            dep_errors
+        };
+        raw_errors
+            .into_iter()
+            .map(|d| {
+                if d.file == norm_str {
+                    d
+                } else {
+                    crate::ModuleDiagnostic::new(
+                        d.file.clone(),
+                        d.code,
+                        1,
+                        format!("[{}:{}] {}", d.file, d.line, d.message),
+                    )
+                }
+            })
+            .collect()
     }
 
     fn handle_hover(&self, params: Option<&JsonValue>) -> Result<JsonValue, String> {
@@ -394,22 +500,71 @@ impl LspServer {
         ]))
     }
 
-    fn handle_code_action(&self, params: Option<&JsonValue>) -> Result<JsonValue, String> {
+    fn handle_code_action(&mut self, params: Option<&JsonValue>) -> Result<JsonValue, String> {
         let uri = params
             .and_then(|p| p.get("textDocument"))
             .and_then(|td| td.get("uri"))
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "missing textDocument.uri".to_string())?;
         let path = uri_to_path(uri).ok_or_else(|| "invalid file URI".to_string())?;
-        let Some(text) = self.open_docs.get(&path) else {
+        let Some(text) = self.open_docs.get(&path).cloned() else {
             return Ok(JsonValue::Array(Vec::new()));
         };
-        let (rewritten, actions) = crate::fix::fix_blz_source(&path.display().to_string(), text);
-        if actions.is_empty() || rewritten == *text {
-            return Ok(JsonValue::Array(Vec::new()));
+        let mut out = Vec::new();
+        if let Some(range) = params.and_then(|p| p.get("range")) {
+            for d in self.document_errors(&path) {
+                let Some(fix) = &d.suggested_fix else {
+                    continue;
+                };
+                if !overlaps(range, diagnostic_range(&text, &d))? {
+                    continue;
+                }
+                let edit = JsonValue::from_obj([
+                    (
+                        "range",
+                        range_to_json(Range {
+                            start: position(&text, fix.line, Some(fix.col)),
+                            end: position(&text, fix.end_line, Some(fix.end_col)),
+                        }),
+                    ),
+                    ("newText", JsonValue::from(fix.replacement.as_str())),
+                ]);
+                let mut changes = JsonValue::object();
+                changes.insert(uri.to_owned(), JsonValue::Array(vec![edit]));
+                out.push(JsonValue::from_obj([
+                    ("title", JsonValue::from(fix.description.as_str())),
+                    ("kind", JsonValue::from("quickfix")),
+                    ("isPreferred", JsonValue::Bool(true)),
+                    (
+                        "edit",
+                        JsonValue::from_obj([("changes", JsonValue::Object(changes))]),
+                    ),
+                ]));
+            }
+            if !out.is_empty() {
+                return Ok(JsonValue::Array(out));
+            }
         }
-        if crate::compile(text).is_ok() && crate::compile(&rewritten).is_err() {
-            return Ok(JsonValue::Array(Vec::new()));
+        // Preserve whole-document migrations when no diagnostic repair applies.
+        let (rewritten, actions) = crate::fix::fix_blz_source(&path.display().to_string(), &text);
+        if let Some(range) = params.and_then(|p| p.get("range")) {
+            let mut matches = false;
+            for action in &actions {
+                let span = Range {
+                    start: position(&text, action.line, Some(1)),
+                    end: position(&text, action.line, None),
+                };
+                matches |= overlaps(range, span)?;
+            }
+            if !matches {
+                return Ok(JsonValue::Array(out));
+            }
+        }
+        if actions.is_empty() || rewritten == text {
+            return Ok(JsonValue::Array(out));
+        }
+        if crate::compile(&text).is_ok() && crate::compile(&rewritten).is_err() {
+            return Ok(JsonValue::Array(out));
         }
         let codes: Vec<&str> = actions.iter().map(|a| a.code).collect();
         let title = format!(
@@ -425,7 +580,7 @@ impl LspServer {
                         line: 0,
                         character: 0,
                     },
-                    end: end_position_of(text),
+                    end: end_position_of(&text),
                 }),
             ),
             ("newText", JsonValue::from(rewritten)),
@@ -441,7 +596,8 @@ impl LspServer {
                 JsonValue::from_obj([("changes", JsonValue::Object(changes))]),
             ),
         ]);
-        Ok(JsonValue::Array(vec![code_action]))
+        out.push(code_action);
+        Ok(JsonValue::Array(out))
     }
 
     fn handle_formatting(&self, params: Option<&JsonValue>) -> Result<JsonValue, String> {
@@ -506,195 +662,55 @@ fn initialize_result() -> JsonValue {
     ])
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
+fn position(text: &str, line: usize, col: Option<usize>) -> Position {
+    let idx = line.saturating_sub(1);
+    let Some(raw) = text.split('\n').nth(idx) else {
+        return end_position_of(text);
+    };
+    let line_text = raw.strip_suffix('\r').unwrap_or(raw);
+    let character = line_text
+        .chars()
+        .take(col.unwrap_or(usize::MAX).saturating_sub(1))
+        .map(char::len_utf16)
+        .sum::<usize>();
+    Position {
+        line: idx as u32,
+        character: character as u32,
+    }
 }
 
-/// Locate an enclosing `blazar.toml` or crate root (`main.blz` / `lib.blz`) walking up at most 6 dirs.
-fn find_project_root(
-    path: &Path,
-    open_docs: &HashMap<PathBuf, String>,
-) -> Option<(PathBuf, String, bool)> {
-    let mut probe = path.parent()?.to_path_buf();
-    for _ in 0..6 {
-        let manifest = probe.join("blazar.toml");
-        if is_regular_file(&manifest) {
-            return Some((probe, "blazar.toml".to_string(), true));
-        }
-        for root_file in ["main.blz", "lib.blz"] {
-            let cand = probe.join(root_file);
-            if open_docs.contains_key(&cand) || is_regular_file(&cand) {
-                return Some((probe, root_file.to_string(), false));
-            }
-        }
-        let Some(parent) = probe.parent() else { break };
-        probe = parent.to_path_buf();
-    }
-    None
-}
-
-fn compute_diagnostics(
-    path: &Path,
-    text: &str,
-    open_docs: &HashMap<PathBuf, String>,
-) -> Vec<JsonValue> {
-    let has_modules = text.lines().any(|l| {
-        let t = l.trim_start();
-        t.starts_with("mod ")
-            || t.starts_with("pub mod ")
-            || t.starts_with("pub use ")
-            || (t.starts_with("use ") && !t.starts_with("use std::"))
-    });
-
-    if let Some((root_dir, root_entry, is_manifest)) = find_project_root(path, open_docs) {
-        let rel_current = path
-            .strip_prefix(&root_dir)
-            .ok()
-            .and_then(|p| p.to_str())
-            .map(|s| s.replace('\\', "/"));
-
-        // If this is a `blazar.toml` project and no unsaved open buffers diverge from disk,
-        // use `compile_project` directly so external dependencies resolve identically to CLI.
-        if is_manifest {
-            let all_match_disk = open_docs.iter().all(|(p, content)| {
-                !p.starts_with(&root_dir)
-                    || fs::read_to_string(p)
-                        .map(|d| d == *content)
-                        .unwrap_or(false)
-            });
-            if all_match_disk {
-                return match crate::compile_project(&root_dir.join(&root_entry)) {
-                    Ok(_) => Vec::new(),
-                    Err(d) => vec![map_module_diag(text, rel_current.as_deref(), d)],
-                };
-            }
-        }
-
-        if has_modules || rel_current.as_deref() != Some(&root_entry) {
-            let entry_name = if is_manifest {
-                "main.blz".to_string()
-            } else {
-                root_entry
-            };
-            let files = collect_bounded_overlay(&root_dir, path, text, open_docs);
-            if files.contains_key(&entry_name) {
-                return match crate::compile_modules(&entry_name, &files) {
-                    Ok(_) => Vec::new(),
-                    Err(d) => vec![map_module_diag(text, rel_current.as_deref(), d)],
-                };
-            }
-        }
-    } else if has_modules
-        && let (Some(dir), Some(root_name)) =
-            (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    {
-        let files = collect_bounded_overlay(dir, path, text, open_docs);
-        return match crate::compile_modules(root_name, &files) {
-            Ok(_) => Vec::new(),
-            Err(d) => vec![map_module_diag(text, Some(root_name), d)],
-        };
-    }
-
-    match crate::compile(text) {
-        Ok(_) => vet_warnings_to_json(path, text),
-        Err(d) => vec![diag_to_json(
+fn diagnostic_range(text: &str, d: &crate::ModuleDiagnostic) -> Range {
+    Range {
+        start: position(text, d.line, Some(d.col.unwrap_or(1))),
+        end: position(
             text,
-            d.line.saturating_sub(1),
-            d.code,
-            &d.message,
-        )],
+            if d.col.is_some() {
+                d.end_line.unwrap_or(d.line)
+            } else {
+                d.line
+            },
+            d.col.and(d.end_col),
+        ),
     }
 }
 
-fn map_module_diag(text: &str, rel_current: Option<&str>, d: crate::ModuleDiagnostic) -> JsonValue {
-    let matches_current =
-        rel_current.is_some_and(|rc| d.file == rc || d.file.ends_with(&format!("/{rc}")));
-    let line_idx = if matches_current {
-        d.line.saturating_sub(1)
+fn overlaps(request: &JsonValue, span: Range) -> Result<bool, String> {
+    let point = |key: &str| -> Option<(u64, u64)> {
+        let p = request.get(key)?;
+        Some((p.get("line")?.as_u64()?, p.get("character")?.as_u64()?))
+    };
+    let start = point("start").ok_or("invalid range.start")?;
+    let end = point("end").ok_or("invalid range.end")?;
+    if start > end {
+        return Err("reversed range".into());
+    }
+    let key = |p: Position| (u64::from(p.line), u64::from(p.character));
+    let (a, b) = (key(span.start), key(span.end));
+    Ok(if start == end || a == b {
+        start <= b && a <= end
     } else {
-        0
-    };
-    let msg = if matches_current {
-        d.message
-    } else {
-        format!("[{}:{}] {}", d.file, d.line, d.message)
-    };
-    diag_to_json(text, line_idx, d.code, &msg)
-}
-
-fn collect_bounded_overlay(
-    root_dir: &Path,
-    active_path: &Path,
-    active_text: &str,
-    open_docs: &HashMap<PathBuf, String>,
-) -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
-    let mut total_bytes = 0usize;
-
-    if root_dir.is_dir() {
-        collect_dir_blz(root_dir, root_dir, 0, &mut files, &mut total_bytes);
-    }
-
-    for (doc_path, doc_src) in open_docs {
-        if let Ok(rel) = doc_path.strip_prefix(root_dir)
-            && let Some(rel_str) = rel.to_str()
-        {
-            files.insert(rel_str.replace('\\', "/"), doc_src.clone());
-        }
-    }
-    if let Ok(rel) = active_path.strip_prefix(root_dir)
-        && let Some(rel_str) = rel.to_str()
-    {
-        files.insert(rel_str.replace('\\', "/"), active_text.to_string());
-    }
-    files
-}
-
-fn collect_dir_blz(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut BTreeMap<String, String>,
-    total_bytes: &mut usize,
-) {
-    if depth > 4 || out.len() >= MAX_SCAN_FILES || *total_bytes >= MAX_SCAN_BYTES {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_SCAN_FILES || *total_bytes >= MAX_SCAN_BYTES {
-            break;
-        }
-        let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | ".git" | "node_modules" | ".local-data") {
-                continue;
-            }
-            collect_dir_blz(root, &p, depth + 1, out, total_bytes);
-        } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("blz") {
-            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            if *total_bytes + len > MAX_SCAN_BYTES {
-                continue;
-            }
-            if let (Ok(rel), Ok(src)) = (p.strip_prefix(root), fs::read_to_string(&p))
-                && let Some(rel_str) = rel.to_str()
-            {
-                *total_bytes += src.len();
-                out.insert(rel_str.replace('\\', "/"), src);
-            }
-        }
-    }
+        start < b && a < end
+    })
 }
 
 fn vet_warnings_to_json(path: &Path, text: &str) -> Vec<JsonValue> {
@@ -732,34 +748,6 @@ fn vet_warnings_to_json(path: &Path, text: &str) -> Vec<JsonValue> {
             ])
         })
         .collect()
-}
-
-fn diag_to_json(text: &str, line_idx: usize, code: &str, message: &str) -> JsonValue {
-    let lines: Vec<&str> = text.lines().collect();
-    let clamped_line = if lines.is_empty() {
-        0
-    } else {
-        line_idx.min(lines.len() - 1)
-    };
-    let line_text = lines.get(clamped_line).copied().unwrap_or("");
-    let end_col = utf16_col(line_text, line_text.len());
-    let range = Range {
-        start: Position {
-            line: u32::try_from(clamped_line).unwrap_or(u32::MAX),
-            character: 0,
-        },
-        end: Position {
-            line: u32::try_from(clamped_line).unwrap_or(u32::MAX),
-            character: end_col,
-        },
-    };
-    JsonValue::from_obj([
-        ("range", range_to_json(range)),
-        ("severity", JsonValue::Int(1)),
-        ("code", JsonValue::from(code)),
-        ("source", JsonValue::from("blazar")),
-        ("message", JsonValue::from(message)),
-    ])
 }
 
 fn extract_doc_pos(params: Option<&JsonValue>) -> Result<(PathBuf, Position), String> {

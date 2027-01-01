@@ -99,7 +99,7 @@ fn fold_block(block: &mut GBlock, stats: &mut OptStats) {
                 }
                 match cond.kind {
                     GExprKind::Bool(true)
-                        if block_has_no_lets(then_branch)
+                        if block_is_splice_safe(then_branch)
                             && !block_contains_return(then_branch) =>
                     {
                         stats.branches_pruned += 1;
@@ -113,7 +113,7 @@ fn fold_block(block: &mut GBlock, stats: &mut OptStats) {
                     }
                     GExprKind::Bool(false) => {
                         if let Some(eb) = else_branch {
-                            if block_has_no_lets(eb) && !block_contains_return(eb) {
+                            if block_is_splice_safe(eb) && !block_contains_return(eb) {
                                 stats.branches_pruned += 1;
                                 new_stmts.extend(std::mem::take(&mut eb.stmts));
                                 if let Some(tail) = eb.tail.take() {
@@ -205,11 +205,12 @@ fn fold_block(block: &mut GBlock, stats: &mut OptStats) {
     }
 }
 
-fn block_has_no_lets(block: &GBlock) -> bool {
+/// A `let` would leak into the enclosing block, and a `defer` would run at its end instead.
+fn block_is_splice_safe(block: &GBlock) -> bool {
     block
         .stmts
         .iter()
-        .all(|s| !matches!(s.kind, GStmtKind::Let { .. }))
+        .all(|s| !matches!(s.kind, GStmtKind::Let { .. } | GStmtKind::Defer(_)))
 }
 
 fn fold_expr(expr: &mut GExpr, stats: &mut OptStats) {
@@ -262,6 +263,12 @@ fn fold_expr(expr: &mut GExpr, stats: &mut OptStats) {
                 (BinOp::Mul, GExprKind::Int(a), GExprKind::Int(b)) => {
                     a.checked_mul(*b).map(GExprKind::Int)
                 }
+                (BinOp::Div, GExprKind::Int(a), GExprKind::Int(b)) => {
+                    a.checked_div(*b).map(GExprKind::Int)
+                }
+                (BinOp::Rem, GExprKind::Int(a), GExprKind::Int(b)) => {
+                    a.checked_rem(*b).map(GExprKind::Int)
+                }
                 (
                     BinOp::Add,
                     GExprKind::TypedInt { value: a, ty: ta },
@@ -279,7 +286,7 @@ fn fold_expr(expr: &mut GExpr, stats: &mut OptStats) {
                     ty: ta.clone(),
                 }),
                 (
-                    BinOp::Mul,
+                    BinOp::Mul | BinOp::Div | BinOp::Rem,
                     GExprKind::TypedInt { value: a, ty: ta },
                     GExprKind::TypedInt { value: b, ty: tb },
                 ) if ta == tb => checked_signed_op(*op, *a, *b, ta).map(|v| GExprKind::TypedInt {
@@ -346,6 +353,9 @@ fn fold_expr(expr: &mut GExpr, stats: &mut OptStats) {
                 (BinOp::Mul, _, GExprKind::Int(1)) if is_strictly_pure(left) => {
                     Some(left.kind.clone())
                 }
+                (BinOp::Div, _, GExprKind::Int(1)) if is_strictly_pure(left) => {
+                    Some(left.kind.clone())
+                }
                 (BinOp::Mul, GExprKind::Int(1), _) if is_strictly_pure(right) => {
                     Some(right.kind.clone())
                 }
@@ -376,7 +386,11 @@ fn fold_expr(expr: &mut GExpr, stats: &mut OptStats) {
                 stats.const_folds += 1;
             }
         }
-        GExprKind::SomeVal(e) | GExprKind::OkVal(e) | GExprKind::ErrVal(e) => fold_expr(e, stats),
+        GExprKind::SomeVal(e)
+        | GExprKind::OkVal(e)
+        | GExprKind::ErrVal(e)
+        | GExprKind::RefineCheck { arg: e, .. }
+        | GExprKind::RefineConstNew { arg: e, .. } => fold_expr(e, stats),
         GExprKind::Tuple(es) => {
             for e in es {
                 fold_expr(e, stats);
@@ -470,6 +484,8 @@ fn checked_signed_op(op: BinOp, a: i128, b: i128, ty: &GType) -> Option<i128> {
                 BinOp::Add => x.checked_add(y).map(i128::from),
                 BinOp::Sub => x.checked_sub(y).map(i128::from),
                 BinOp::Mul => x.checked_mul(y).map(i128::from),
+                BinOp::Div => x.checked_div(y).map(i128::from),
+                BinOp::Rem => x.checked_rem(y).map(i128::from),
                 _ => None,
             }
         }
@@ -480,6 +496,8 @@ fn checked_signed_op(op: BinOp, a: i128, b: i128, ty: &GType) -> Option<i128> {
                 BinOp::Add => x.checked_add(y).map(i128::from),
                 BinOp::Sub => x.checked_sub(y).map(i128::from),
                 BinOp::Mul => x.checked_mul(y).map(i128::from),
+                BinOp::Div => x.checked_div(y).map(i128::from),
+                BinOp::Rem => x.checked_rem(y).map(i128::from),
                 _ => None,
             }
         }
@@ -947,6 +965,11 @@ fn expr_uses_var_capacity_insensitively(expr: &GExpr, target: &str) -> bool {
                     | (BuiltinMethod::BytesPushByte, "push_byte")
                     | (BuiltinMethod::BytesExtendStr, "extend_str")
                     | (BuiltinMethod::BytesGetByte, "get_byte")
+                    | (BuiltinMethod::BytesFindByte, "find_byte")
+                    | (BuiltinMethod::BytesFindByte2, "find_byte2")
+                    | (BuiltinMethod::BytesRfindByte, "rfind_byte")
+                    | (BuiltinMethod::BytesCountByte, "count_byte")
+                    | (BuiltinMethod::BytesFindJsonEscape, "find_json_escape")
                     | (BuiltinMethod::Plain, "push" | "pop" | "is_empty" | "clear")
             );
             safe_method
@@ -970,7 +993,9 @@ fn expr_uses_var_capacity_insensitively(expr: &GExpr, target: &str) -> bool {
         | GExprKind::AtomicU64New(base)
         | GExprKind::SomeVal(base)
         | GExprKind::OkVal(base)
-        | GExprKind::ErrVal(base) => expr_uses_var_capacity_insensitively(base, target),
+        | GExprKind::ErrVal(base)
+        | GExprKind::RefineCheck { arg: base, .. }
+        | GExprKind::RefineConstNew { arg: base, .. } => expr_uses_var_capacity_insensitively(base, target),
         GExprKind::BinOp { left, right, .. }
         | GExprKind::SaturatingRangeCap {
             start: left,
@@ -1168,7 +1193,9 @@ fn is_strictly_pure(expr: &GExpr) -> bool {
         | GExprKind::Cast { expr: base, .. }
         | GExprKind::SomeVal(base)
         | GExprKind::OkVal(base)
-        | GExprKind::ErrVal(base) => is_strictly_pure(base),
+        | GExprKind::ErrVal(base)
+        | GExprKind::RefineCheck { arg: base, .. }
+        | GExprKind::RefineConstNew { arg: base, .. } => is_strictly_pure(base),
         GExprKind::TypedInt { .. } => true,
         GExprKind::Tuple(es) => es.iter().all(is_strictly_pure),
         GExprKind::StructLit { fields, .. } => fields.iter().all(|(_, e)| is_strictly_pure(e)),
@@ -1233,7 +1260,9 @@ fn collect_expr_vars(expr: &GExpr, out: &mut HashSet<String>) {
         | GExprKind::AtomicU64New(base)
         | GExprKind::SomeVal(base)
         | GExprKind::OkVal(base)
-        | GExprKind::ErrVal(base) => collect_expr_vars(base, out),
+        | GExprKind::ErrVal(base)
+        | GExprKind::RefineCheck { arg: base, .. }
+        | GExprKind::RefineConstNew { arg: base, .. } => collect_expr_vars(base, out),
         GExprKind::BinOp { left, right, .. }
         | GExprKind::SaturatingRangeCap {
             start: left,
@@ -1506,7 +1535,9 @@ fn expr_contains_return(expr: &GExpr) -> bool {
         | GExprKind::AtomicU64New(base)
         | GExprKind::SomeVal(base)
         | GExprKind::OkVal(base)
-        | GExprKind::ErrVal(base) => expr_contains_return(base),
+        | GExprKind::ErrVal(base)
+        | GExprKind::RefineCheck { arg: base, .. }
+        | GExprKind::RefineConstNew { arg: base, .. } => expr_contains_return(base),
         GExprKind::BinOp { left, right, .. }
         | GExprKind::SaturatingRangeCap {
             start: left,
@@ -1587,7 +1618,10 @@ fn stmt_contains_call(stmt: &GStmt) -> bool {
 
 fn expr_contains_call(expr: &GExpr) -> bool {
     match &expr.kind {
-        GExprKind::Call { .. } | GExprKind::StdCall { .. } => true,
+        GExprKind::Call { .. }
+        | GExprKind::StdCall { .. }
+        | GExprKind::RefineCheck { .. }
+        | GExprKind::RefineConstNew { .. } => true,
         GExprKind::MethodCall {
             recv,
             args,

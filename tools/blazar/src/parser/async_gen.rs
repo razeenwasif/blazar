@@ -494,7 +494,7 @@ impl Parser {
     }
 
     fn ag_cmp(&mut self) -> Result<AgExpr, Diagnostic> {
-        let mut left = self.ag_add()?;
+        let mut left = self.ag_xor()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => BinOp::Eq,
@@ -505,6 +505,41 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 _ => break,
             };
+            let line = self.advance().line;
+            let right = self.ag_xor()?;
+            left = AgExpr {
+                line,
+                kind: AgExprKind::BinOp {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn ag_xor(&mut self) -> Result<AgExpr, Diagnostic> {
+        let mut left = self.ag_shift()?;
+        while self.peek().kind == TokenKind::Caret {
+            let line = self.advance().line;
+            let right = self.ag_shift()?;
+            left = AgExpr {
+                line,
+                kind: AgExprKind::BinOp {
+                    op: BinOp::BitXor,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn ag_shift(&mut self) -> Result<AgExpr, Diagnostic> {
+        let mut left = self.ag_add()?;
+        while let Some(op) = self.peek_shift() {
+            self.advance();
             let line = self.advance().line;
             let right = self.ag_add()?;
             left = AgExpr {
@@ -543,13 +578,19 @@ impl Parser {
 
     fn ag_mul(&mut self) -> Result<AgExpr, Diagnostic> {
         let mut left = self.ag_unary()?;
-        while self.peek().kind == TokenKind::Star {
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
+                _ => break,
+            };
             let line = self.advance().line;
             let right = self.ag_unary()?;
             left = AgExpr {
                 line,
                 kind: AgExprKind::BinOp {
-                    op: BinOp::Mul,
+                    op,
                     left: Box::new(left),
                     right: Box::new(right),
                 },

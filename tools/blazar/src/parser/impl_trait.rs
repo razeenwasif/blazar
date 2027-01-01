@@ -744,7 +744,7 @@ impl Parser {
     }
 
     fn it_cmp(&mut self) -> Result<ItExpr, Diagnostic> {
-        let mut left = self.it_add()?;
+        let mut left = self.it_xor()?;
         loop {
             let op = match self.peek().kind {
                 TokenKind::EqEq => BinOp::Eq,
@@ -755,6 +755,41 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 _ => break,
             };
+            let line = self.advance().line;
+            let right = self.it_xor()?;
+            left = ItExpr {
+                line,
+                kind: ItExprKind::BinOp {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn it_xor(&mut self) -> Result<ItExpr, Diagnostic> {
+        let mut left = self.it_shift()?;
+        while self.peek().kind == TokenKind::Caret {
+            let line = self.advance().line;
+            let right = self.it_shift()?;
+            left = ItExpr {
+                line,
+                kind: ItExprKind::BinOp {
+                    op: BinOp::BitXor,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+            };
+        }
+        Ok(left)
+    }
+
+    fn it_shift(&mut self) -> Result<ItExpr, Diagnostic> {
+        let mut left = self.it_add()?;
+        while let Some(op) = self.peek_shift() {
+            self.advance();
             let line = self.advance().line;
             let right = self.it_add()?;
             left = ItExpr {
@@ -793,13 +828,19 @@ impl Parser {
 
     fn it_mul(&mut self) -> Result<ItExpr, Diagnostic> {
         let mut left = self.it_unary()?;
-        while self.peek().kind == TokenKind::Star {
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
+                _ => break,
+            };
             let line = self.advance().line;
             let right = self.it_unary()?;
             left = ItExpr {
                 line,
                 kind: ItExprKind::BinOp {
-                    op: BinOp::Mul,
+                    op,
                     left: Box::new(left),
                     right: Box::new(right),
                 },

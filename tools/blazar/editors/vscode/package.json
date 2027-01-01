@@ -2,7 +2,7 @@
   "name": "blazar-lang",
   "displayName": "Blazar Language Support",
   "description": "Syntax highlighting, formatting (`blazar fmt`), and Language Server Protocol (`blazar lsp`) for Blazar (.blz) files.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "baryon",
   "icon": "icons/blazar-logo.svg",
   "engines": {

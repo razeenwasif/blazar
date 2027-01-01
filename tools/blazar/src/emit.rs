@@ -52,18 +52,31 @@ pub(super) fn rust(checked: &crate::check::Checked, token: TokenBinding) -> Stri
 }
 
 pub(crate) fn rust_program(program: &Program, token: TokenBinding, include_tests: bool) -> String {
-    rust_program_mode(program, token, include_tests, false)
+    rust_program_with_options(
+        program,
+        token,
+        generics_emit::EmitOptions {
+            include_tests,
+            ..generics_emit::EmitOptions::default()
+        },
+    )
 }
 
 pub(crate) fn rust_program_with_benches(program: &Program, token: TokenBinding) -> String {
-    rust_program_mode(program, token, false, true)
+    rust_program_with_options(
+        program,
+        token,
+        generics_emit::EmitOptions {
+            include_benches: true,
+            ..generics_emit::EmitOptions::default()
+        },
+    )
 }
 
-fn rust_program_mode(
+pub(crate) fn rust_program_with_options(
     program: &Program,
     token: TokenBinding,
-    include_tests: bool,
-    include_benches: bool,
+    opts: generics_emit::EmitOptions,
 ) -> String {
     let names = Names::new(program);
     let mut out = String::from(
@@ -121,13 +134,7 @@ fn rust_program_mode(
         out.push_str(&impl_trait_emit::emit(program));
     }
     if !program.generics.is_empty() {
-        if include_benches {
-            out.push_str(&generics_emit::emit_with_benches(program));
-        } else if include_tests {
-            out.push_str(&generics_emit::emit_with_tests(program));
-        } else {
-            out.push_str(&generics_emit::emit(program));
-        }
+        out.push_str(&generics_emit::emit_with_options(program, opts));
     }
     if !program.async_gen.is_empty() {
         out.push_str(&async_gen_emit::emit(program));

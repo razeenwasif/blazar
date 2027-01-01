@@ -52,9 +52,20 @@ fn declare<'a>(names: &mut HashSet<&'a str>, name: &'a str, line: usize) -> Resu
     Ok(())
 }
 
-pub(super) fn verify(mut program: Program) -> Result<Checked> {
+pub(super) fn verify(program: Program) -> Result<Checked> {
+    verify_all(program).map_err(|mut errs| errs.remove(0))
+}
+
+pub(super) fn verify_all(mut program: Program) -> std::result::Result<Checked, Vec<Diagnostic>> {
+    verify_legacy(&mut program).map_err(|d| vec![d])?;
+    generics_check::verify_all(&mut program)?;
+    async_gen_check::verify(&mut program).map_err(|d| vec![d])?;
+    Ok(Checked(program))
+}
+
+fn verify_legacy(program: &mut Program) -> Result {
     let mut names = HashSet::new();
-    soa_check::verify(&program)?;
+    soa_check::verify(program)?;
     let columns: Vec<_> = program
         .rows
         .iter()
@@ -296,20 +307,18 @@ pub(super) fn verify(mut program: Program) -> Result<Checked> {
     // Resolve all places, moves and call shapes before any invalid helper
     // can contribute permissions to an otherwise well-typed caller.
     for f in &program.functions {
-        body(&program, f, |_, _, _| Ok(()))?;
+        body(program, f, |_, _, _| Ok(()))?;
     }
-    infer(&mut program)?;
+    infer(program)?;
     for f in &program.functions {
-        body(&program, f, |region, write, line| {
+        body(program, f, |region, write, line| {
             require(f, region, write, line)
         })?;
     }
-    dispatch::verify(&mut program)?;
-    comptime::verify(&program)?;
-    impl_trait_check::verify(&mut program)?;
-    generics_check::verify(&mut program)?;
-    async_gen_check::verify(&mut program)?;
-    Ok(Checked(program))
+    dispatch::verify(program)?;
+    comptime::verify(program)?;
+    impl_trait_check::verify(program)?;
+    Ok(())
 }
 
 fn require(f: &Function, region: &str, write: bool, line: usize) -> Result {

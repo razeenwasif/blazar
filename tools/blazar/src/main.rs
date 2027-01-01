@@ -203,14 +203,49 @@ fn emit_json_diagnostics(diags: &[blazar::json::JsonValue]) -> Result<(), String
         .map_err(|e| e.to_string())
 }
 
-fn diag_json_obj(file: &str, line: usize, code: &str, message: &str) -> blazar::json::JsonValue {
-    blazar::json::JsonValue::from_obj([
-        ("file", blazar::json::JsonValue::from(file)),
-        ("line", blazar::json::JsonValue::from(line)),
-        ("code", blazar::json::JsonValue::from(code)),
-        ("severity", blazar::json::JsonValue::from("error")),
-        ("message", blazar::json::JsonValue::from(message)),
-    ])
+fn render_errors(path: &std::path::Path, errors: &[blazar::ModuleDiagnostic]) -> String {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    blazar::format_diagnostics_terminal(errors, &|file| {
+        let name = std::path::Path::new(file);
+        let resolved = if name.is_absolute() || name == path || name.starts_with(dir) {
+            name.to_owned()
+        } else {
+            dir.join(name)
+        };
+        fs::read_to_string(resolved).ok()
+    })
+}
+
+// Keep the stable file:line: CODE: prefix on emit and lock commands.
+fn legacy_error(path: &std::path::Path, e: blazar::ModuleDiagnostic) -> String {
+    let header = format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message);
+    let rendered = render_errors(path, &[e]);
+    match rendered.split_once('\n') {
+        Some((_, body)) => format!("{header}\n{body}"),
+        None => header,
+    }
+}
+
+fn report(
+    path: &std::path::Path,
+    errors: &[blazar::ModuleDiagnostic],
+    json: bool,
+) -> Result<(), String> {
+    if json {
+        emit_json_diagnostics(
+            &errors
+                .iter()
+                .map(blazar::ModuleDiagnostic::to_json)
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else if json {
+        Err(String::new())
+    } else {
+        Err(render_errors(path, errors))
+    }
 }
 
 fn run_init(args: &[std::ffi::OsString]) -> Result<(), String> {
@@ -245,6 +280,8 @@ fn run_build(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut target_flag: Option<String> = None;
     let mut release = false;
     let mut fast_codegen = false;
+    let mut enforce_contracts = false;
+    let mut enforce_budgets = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -266,6 +303,8 @@ fn run_build(args: &[std::ffi::OsString]) -> Result<(), String> {
             }
             "--release" => release = true,
             "--fast-codegen" => fast_codegen = true,
+            "--enforce-contracts" => enforce_contracts = true,
+            "--enforce-budgets" => enforce_budgets = true,
             s if s.starts_with('-') => {
                 return Err(format!("unknown flag `{s}` for `blazar build`"));
             }
@@ -275,14 +314,19 @@ fn run_build(args: &[std::ffi::OsString]) -> Result<(), String> {
     }
     let input = blazar::toolchain::resolve_input_path(raw_input.as_deref())?;
     let target = blazar::toolchain::resolve_target(target_flag.as_deref())?;
-    let report = blazar::toolchain::build_binary(&blazar::toolchain::BuildOptions {
-        input,
-        output,
-        target,
-        release,
-        fast_codegen,
-        cache_dir: None,
-    })?;
+    let active_contracts = !release || enforce_contracts;
+    let report = blazar::toolchain::build_binary_with_enforcement(
+        &blazar::toolchain::BuildOptions {
+            input,
+            output,
+            target,
+            release,
+            fast_codegen,
+            cache_dir: None,
+        },
+        active_contracts,
+        enforce_budgets,
+    )?;
     let mode = if report.cache_hit {
         "cached"
     } else {
@@ -299,44 +343,177 @@ fn run_build(args: &[std::ffi::OsString]) -> Result<(), String> {
 fn run_exec(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut raw_input: Option<std::path::PathBuf> = None;
     let mut fast = false;
+    let mut explicit_compiled = false;
+    let mut release = false;
+    let mut enforce_contracts = false;
+    let mut enforce_budgets = false;
+    let mut det_sched = false;
+    let mut sched_trace = false;
+    let mut sched_policy = blazar::sched::SchedPolicy::Pct;
+    let mut sched_seed = blazar::testing::DEFAULT_SEED;
+    let mut sched_case: u64 = 0;
     let mut extra_args = Vec::new();
     let mut passthrough = false;
-    for arg in args {
-        let s = arg.to_string_lossy();
-        if passthrough {
-            extra_args.push(s.into_owned());
-            continue;
-        }
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if passthrough { extra_args.push(s.into_owned()); i += 1; continue; }
         match s.as_ref() {
             "--" => passthrough = true,
             "--fast" => fast = true,
-            "--compiled" => fast = false,
+            "--compiled" => { fast = false; explicit_compiled = true; }
+            "--release" => release = true,
+            "--enforce-contracts" => enforce_contracts = true,
+            "--enforce-budgets" => enforce_budgets = true,
+            "--det-sched" => { det_sched = true; fast = true; }
+            "--sched-trace" => { sched_trace = true; det_sched = true; fast = true; }
+            "--sched-policy" => {
+                i += 1;
+                let v = args.get(i).ok_or("expected policy after `--sched-policy`")?.to_string_lossy();
+                sched_policy = blazar::sched::SchedPolicy::parse(&v)?;
+                det_sched = true; fast = true;
+            }
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("expected integer after `--seed`")?.to_string_lossy();
+                sched_seed = v.parse::<u64>().map_err(|_| format!("invalid `--seed` value `{v}`"))?;
+            }
+            "--replay-sched" => {
+                i += 1;
+                let v = args.get(i).ok_or("expected `bs1_` token after `--replay-sched`")?.to_string_lossy();
+                let r = blazar::sched::decode_sched_replay_token(&v)?;
+                sched_policy = r.policy; sched_seed = r.seed; sched_case = r.case_idx;
+                det_sched = true; fast = true;
+            }
             f if f.starts_with('-') => return Err(format!("unknown flag `{f}` for `blazar run`")),
-            _ => raw_input = Some(std::path::PathBuf::from(arg)),
+            _ => raw_input = Some(std::path::PathBuf::from(&args[i])),
         }
+        i += 1;
+    }
+    if det_sched && explicit_compiled {
+        return Err("`--det-sched` is supported only in `--fast` (interpreter) mode".into());
     }
     let input = blazar::toolchain::resolve_input_path(raw_input.as_deref())?;
-    blazar::toolchain::run_program(&input, fast, &extra_args)
+    let active_contracts = !release || enforce_contracts;
+    if det_sched {
+        let sched = blazar::sched::DetScheduler::new(sched_policy, sched_seed, sched_case);
+        let run_res = blazar::interp::run_main_project_with_scheduler(&input, true, &extra_args, active_contracts, enforce_budgets, sched);
+        match run_res {
+            Ok((_, trace)) => {
+                if sched_trace { for l in trace { eprintln!("  [sched] {l}"); } }
+                return Ok(());
+            }
+            Err((err, trace)) => {
+                let tok = blazar::sched::encode_sched_replay_token(sched_policy, sched_seed, sched_case, &[]);
+                for l in trace { eprintln!("  [sched] {l}"); }
+                let args_suffix = if extra_args.is_empty() { String::new() } else { format!(" -- {}", extra_args.join(" ")) };
+                return Err(format!("{err}\n  replay: blazar run --fast --replay-sched {tok} {}{args_suffix}", input.display()));
+            }
+        }
+    }
+    blazar::toolchain::run_program_with_enforcement(&input, fast, &extra_args, release, active_contracts, enforce_budgets)
 }
 
 fn run_test(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut raw_input: Option<std::path::PathBuf> = None;
-    let mut fast = true;
-    let mut filter: Option<String> = None;
+    let mut opts = blazar::testing::TestOptions::default();
+    let mut json_out = false;
+    let mut mutate = false;
+    let mut max_mutants: usize = blazar::testing::MAX_MUTANTS_DEFAULT;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].to_string_lossy();
         match a.as_ref() {
-            "--fast" => fast = true,
-            "--compiled" => fast = false,
+            "--fast" => opts.fast = true,
+            "--compiled" => opts.fast = false,
+            "--json" => json_out = true,
+            "--mutate" => mutate = true,
+            "--det-sched" => opts.det_sched = true,
+            "--sched-trace" => { opts.sched_trace = true; opts.det_sched = true; }
+            "--sched-policy" => {
+                i += 1;
+                let v = args.get(i).ok_or("expected policy after `--sched-policy`")?.to_string_lossy();
+                opts.sched_policy = blazar::sched::SchedPolicy::parse(&v)?;
+                opts.det_sched = true;
+            }
             "--filter" | "-run" => {
                 i += 1;
-                filter = Some(
+                opts.filter = Some(
                     args.get(i)
                         .ok_or("expected filter pattern")?
                         .to_string_lossy()
                         .into_owned(),
                 );
+            }
+            "--seed" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--seed`")?
+                    .to_string_lossy();
+                opts.seed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--seed` value `{raw}`"))?;
+            }
+            "--cases" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--cases`")?
+                    .to_string_lossy();
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--cases` value `{raw}`"))?;
+                if n == 0 {
+                    return Err("`--cases` must be >= 1".into());
+                }
+                opts.cases = n;
+            }
+            "--timeout-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--timeout-ms`")?
+                    .to_string_lossy();
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--timeout-ms` value `{raw}`"))?;
+                if n == 0 {
+                    return Err("`--timeout-ms` must be >= 1".into());
+                }
+                opts.timeout_ms = n;
+            }
+            "--replay" => {
+                i += 1;
+                opts.replay = Some(
+                    args.get(i)
+                        .ok_or("expected replay token after `--replay`")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--mutate-file" => {
+                i += 1;
+                opts.mutate_file = Some(
+                    args.get(i)
+                        .ok_or("expected filename after `--mutate-file`")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--max-mutants" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--max-mutants`")?
+                    .to_string_lossy();
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--max-mutants` value `{raw}`"))?;
+                if n == 0 {
+                    return Err("`--max-mutants` must be >= 1".into());
+                }
+                max_mutants = n;
             }
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}` for `blazar test`")),
             _ => raw_input = Some(std::path::PathBuf::from(&args[i])),
@@ -344,38 +521,273 @@ fn run_test(args: &[std::ffi::OsString]) -> Result<(), String> {
         i += 1;
     }
     let input = blazar::toolchain::resolve_input_path(raw_input.as_deref())?;
-    let results = blazar::toolchain::run_tests(&input, fast, filter.as_deref())?;
-    if results.is_empty() {
+    if mutate {
+        let report = blazar::testing::run_mutation_testing(&input, &opts, max_mutants)?;
+        if json_out {
+            println!("{}", report.to_json().to_json_string());
+        } else {
+            let trunc_note = if report.truncated {
+                format!(" [truncated at --max-mutants {max_mutants}]")
+            } else {
+                String::new()
+            };
+            println!(
+                "mutate: {}/{} killed, {} survived, {} skipped ({:.1}% kill rate, {} file(s)){trunc_note}",
+                report.killed,
+                report.killed + report.survived,
+                report.survived,
+                report.skipped,
+                report.kill_rate() * 100.0,
+                report.files_scanned.len()
+            );
+            for o in &report.outcomes {
+                if !o.killed && !o.skipped {
+                    println!(
+                        "  SURVIVED {}:{} [{}] `{}` -> `{}`",
+                        o.site.file, o.site.line, o.site.kind, o.site.original, o.site.replacement
+                    );
+                }
+            }
+        }
+        if report.survived > 0 {
+            return Err(format!("{} mutant(s) survived", report.survived));
+        }
+        return Ok(());
+    }
+
+    let report = blazar::toolchain::run_tests_with_options(&input, &opts)?;
+    if json_out {
+        println!("{}", report.to_json().to_json_string());
+        if report.has_failures() {
+            return Err(format!(
+                "{} test(s) failed ({} failed, {} crashed, {} timeout)",
+                report.failed + report.crashed + report.timeout,
+                report.failed,
+                report.crashed,
+                report.timeout
+            ));
+        }
+        return Ok(());
+    }
+    let executed: Vec<_> = report
+        .tests
+        .iter()
+        .filter(|t| t.verdict != blazar::testing::TestVerdict::Skipped)
+        .collect();
+    if executed.is_empty() {
         println!("no tests found in {}", input.display());
         return Ok(());
     }
-    let mut failed = 0usize;
-    for r in &results {
+    for r in &executed {
         println!("=== RUN   {}", r.name);
         for line in &r.stdout {
             println!("    {line}");
         }
         let ms = (r.duration_us as f64) / 1000.0;
-        if r.passed {
-            println!("--- PASS: {} ({ms:.2}ms)", r.name);
-        } else {
-            failed += 1;
-            println!("--- FAIL: {} ({ms:.2}ms)", r.name);
-            if let Some(err) = &r.error {
-                println!("    {err}");
+        match r.verdict {
+            blazar::testing::TestVerdict::Passed => {
+                if r.cases_run > 1 {
+                    println!("--- PASS: {} ({} cases, {ms:.2}ms)", r.name, r.cases_run);
+                } else {
+                    println!("--- PASS: {} ({ms:.2}ms)", r.name);
+                }
             }
+            blazar::testing::TestVerdict::Failed => {
+                println!("--- FAIL: {} ({ms:.2}ms)", r.name);
+                if let Some(err) = &r.error {
+                    println!("    {err}");
+                }
+                if let Some(tok) = &r.replay_token {
+                    let mode_flag = if opts.fast { "" } else { "--compiled " };
+                    println!(
+                        "    replay: blazar test {} {mode_flag}--filter {:?} --replay {tok}",
+                        input.display(),
+                        r.name
+                    );
+                }
+            }
+            blazar::testing::TestVerdict::Crashed => {
+                println!("--- CRASH: {} ({ms:.2}ms)", r.name);
+                if let Some(err) = &r.error {
+                    println!("    {err}");
+                }
+                if let Some(tok) = &r.replay_token {
+                    let mode_flag = if opts.fast { "" } else { "--compiled " };
+                    println!(
+                        "    replay: blazar test {} {mode_flag}--filter {:?} --replay {tok}",
+                        input.display(),
+                        r.name
+                    );
+                }
+            }
+            blazar::testing::TestVerdict::Timeout => {
+                println!("--- TIMEOUT: {} ({ms:.2}ms)", r.name);
+                if let Some(err) = &r.error {
+                    println!("    {err}");
+                }
+            }
+            blazar::testing::TestVerdict::Skipped => {}
         }
     }
-    let mode = if fast { "interp" } else { "compiled" };
-    if failed > 0 {
-        println!("FAIL ({failed}/{} failed, mode={mode})", results.len());
-        return Err(format!("{failed} test(s) failed"));
+    let failed_total = report.failed + report.crashed + report.timeout;
+    if failed_total > 0 {
+        println!(
+            "FAIL ({failed_total}/{} failed, mode={})",
+            executed.len(),
+            report.mode
+        );
+        return Err(format!("{failed_total} test(s) failed"));
     }
     println!(
-        "PASS ({}/{} passed, mode={mode})",
-        results.len(),
-        results.len()
+        "PASS ({}/{} passed, mode={})",
+        report.passed,
+        executed.len(),
+        report.mode
     );
+    Ok(())
+}
+
+fn run_profile(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let mut raw_input: Option<std::path::PathBuf> = None;
+    let mut opts = blazar::profile::ProfileOptions::default();
+    let mut json_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        match a.as_ref() {
+            "--fast" => opts.fast = true,
+            "--compiled" => opts.fast = false,
+            "--alloc" => opts.alloc = true,
+            "--self-profile" => opts.self_profile = true,
+            "--json" => json_mode = true,
+            "--filter" => {
+                i += 1;
+                opts.filter = Some(
+                    args.get(i)
+                        .ok_or("expected substring after `--filter`")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--iters" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--iters`")?
+                    .to_string_lossy();
+                let n = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--iters` value `{raw}`"))?;
+                if n == 0 {
+                    return Err("`--iters` must be >= 1".into());
+                }
+                opts.fixed_iters = Some(n);
+            }
+            "--runs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("expected integer after `--runs`")?
+                    .to_string_lossy();
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--runs` value `{raw}`"))?;
+                if n == 0 {
+                    return Err("`--runs` must be >= 1".into());
+                }
+                opts.runs = n;
+            }
+            "--against" => {
+                i += 1;
+                opts.against = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("expected path after `--against`")?,
+                ));
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown flag `{s}` for `blazar profile`"));
+            }
+            _ => raw_input = Some(std::path::PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    let input = blazar::toolchain::resolve_input_path(raw_input.as_deref())?;
+    let report = blazar::profile::run_profile(&input, &opts)?;
+    if json_mode {
+        println!("{}", report.to_json().to_json_string());
+        return Ok(());
+    }
+    if let Some(sp) = &report.self_profile {
+        println!(
+            "self-profile: parse={:.2}ms resolve={:.2}ms check={:.2}ms opt={:.2}ms emit={:.2}ms rustc={:.2}ms total={:.2}ms (cache_hit={})",
+            sp.parse_us as f64 / 1000.0,
+            sp.resolve_us as f64 / 1000.0,
+            sp.check_us as f64 / 1000.0,
+            sp.opt_us as f64 / 1000.0,
+            sp.emit_us as f64 / 1000.0,
+            sp.rustc_us as f64 / 1000.0,
+            sp.total_us as f64 / 1000.0,
+            sp.rustc_cache_hit,
+        );
+    }
+    if report.benchmarks.is_empty() && report.self_profile.is_none() {
+        println!("0 benchmarks matched.");
+        return Ok(());
+    }
+    for b in &report.benchmarks {
+        if let Some(a) = b.alloc {
+            println!(
+                "profile {:<28} {:>3}x{:>7} median {:>9.1} ns/op  p95 {:>9.1} ns/op  allocs={} copies={} bytes={} peak={}",
+                b.name,
+                b.samples,
+                b.iters,
+                b.median_ns_per_op,
+                b.p95_ns_per_op,
+                a.heap_allocs,
+                a.buffer_copies,
+                a.alloc_bytes,
+                a.peak_bytes,
+            );
+        } else {
+            println!(
+                "profile {:<28} {:>3}x{:>7} median {:>9.1} ns/op  p95 {:>9.1} ns/op  [min {:.1}, max {:.1}]",
+                b.name,
+                b.samples,
+                b.iters,
+                b.median_ns_per_op,
+                b.p95_ns_per_op,
+                b.min_ns_per_op,
+                b.max_ns_per_op,
+            );
+        }
+    }
+    for c in &report.comparisons {
+        let tag = if c.paired_rotating {
+            "paired AB/BA"
+        } else {
+            "baseline json"
+        };
+        println!(
+            "against {:<28} median {:>+.1}% ({:.1} -> {:.1} ns/op, {:.2}x)  p95 {:>+.1}% [{tag}]",
+            c.name,
+            c.delta_median_pct,
+            c.baseline_median_ns,
+            c.candidate_median_ns,
+            c.speedup,
+            c.delta_p95_pct,
+        );
+    }
+    if !report.missing_from_candidate.is_empty() {
+        eprintln!(
+            "warning: baseline benchmark(s) missing from candidate: {}",
+            report.missing_from_candidate.join(", ")
+        );
+    }
+    if !report.missing_from_baseline.is_empty() {
+        eprintln!(
+            "warning: candidate benchmark(s) not present in baseline: {}",
+            report.missing_from_baseline.join(", ")
+        );
+    }
     Ok(())
 }
 
@@ -513,10 +925,13 @@ fn run_mod(args: &[std::ffi::OsString]) -> Result<(), String> {
 fn run_vet(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut raw_input: Option<std::path::PathBuf> = None;
     let mut json_out = false;
+    let mut strict_caps = false;
     for arg in args {
         let s = arg.to_string_lossy();
         if s == "--json" {
             json_out = true;
+        } else if s == "--strict-caps" {
+            strict_caps = true;
         } else if s.starts_with('-') {
             return Err(format!("unknown flag `{s}` for `blazar vet`"));
         } else {
@@ -524,7 +939,39 @@ fn run_vet(args: &[std::ffi::OsString]) -> Result<(), String> {
         }
     }
     let input = blazar::toolchain::resolve_input_path(raw_input.as_deref())?;
-    let warnings = blazar::vet::vet_path(&input)?;
+    let warnings =
+        blazar::vet::vet_path_with_options(&input, blazar::vet::VetOptions { strict_caps })
+            .map_err(|original| {
+                // Vet also reports non-compiler failures. Enrich only errors that
+                // correspond to the original diagnostic, keeping vet's exit contract.
+                if json_out {
+                    return original;
+                }
+                let same_error = |d: &blazar::ModuleDiagnostic| {
+                    original == format!("{}:{}: {}: {}", d.file, d.line, d.code, d.message)
+                };
+                // Entry paths and manifests can report a sibling module. Resolve
+                // using the project before considering a standalone source.
+                if let Err(ds) = blazar::check_project_all(&input)
+                    && let Some(d) = ds.into_iter().find(same_error)
+                {
+                    return legacy_error(&input, d);
+                }
+                if !input.ends_with("blazar.toml")
+                    && let Ok(src) = fs::read_to_string(&input)
+                    && let Err(ds) = blazar::check_source_all(&src)
+                    && let Some(d) = ds.into_iter().find(|d| {
+                        original
+                            == format!("{}:{}: {}: {}", input.display(), d.line, d.code, d.message)
+                    })
+                {
+                    let rendered = d.format_rich(None, Some(&src));
+                    if let Some((_, body)) = rendered.split_once('\n') {
+                        return format!("{original}\n{body}");
+                    }
+                }
+                original
+            })?;
     if json_out {
         let items: Vec<_> = warnings
             .iter()
@@ -770,7 +1217,7 @@ fn run_upgrade(args: &[std::ffi::OsString]) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "usage: blazar <version [--json] | upgrade [--check] [--version VER] [--repo OWNER/REPO] [--install-dir DIR] [--force] [--json] | init [dir] | fix [--check] [--json] [path] | doc [--markdown|--json] [std|std::mod|path] | build [path] [-o FILE] [--target os/arch] [--release] [--fast-codegen] | run [path] [--fast] [-- args...] | test [path] [--fast|--compiled] [--filter SUBSTR] | bench [path] [--compiled|--fast] [--filter SUBSTR] [--iters N] [--json] | mod tidy [--check] [path] | vet [--json] [path] | lsp | fmt [--check] <files...> | check [--json] <file.blz> | check-project [--json] <root.blz|blazar.toml> | emit-project <root.blz|blazar.toml> | lock-project <blazar.toml> | emit|emit-tokio <file.blz> [--no-opt | --profile FILE | --layout owned|whole|fields|adaptive]>";
+    let usage = "usage: blazar <version [--json] | upgrade [--check] [--version VER] [--repo OWNER/REPO] [--install-dir DIR] [--force] [--json] | init [dir] | fix [--check] [--json] [path] | doc [--markdown|--json] [std|std::mod|path] | build [path] [-o FILE] [--target os/arch] [--release] [--fast-codegen] | run [path] [--fast] [--det-sched] [--sched-policy pct|random|rr] [--sched-trace] [--seed N] [--replay-sched TOK] [-- args...] | test [path] [--fast|--compiled] [--det-sched] [--sched-policy pct|random|rr] [--sched-trace] [--filter SUBSTR] [--seed N] [--cases N] [--timeout-ms N] [--replay TOKEN] [--json] [--mutate] [--max-mutants N] | bench [path] [--compiled|--fast] [--filter SUBSTR] [--iters N] [--json] | profile [path] [--compiled|--fast] [--filter SUBSTR] [--iters N] [--runs K] [--alloc] [--self-profile] [--against PATH] [--json] | mod tidy [--check] [path] | vet [--json] [--strict-caps] [path] | lsp | fmt [--check] <files...> | check [--json] <file.blz> | check-project [--json] <root.blz|blazar.toml> | emit-project <root.blz|blazar.toml> | lock-project <blazar.toml> | emit|emit-tokio <file.blz> [--no-opt | --profile FILE | --layout owned|whole|fields|adaptive]>";
     let Some((command, rest)) = args.split_first() else {
         return Err(usage.into());
     };
@@ -788,6 +1235,9 @@ fn run() -> Result<(), String> {
     }
     if command == "bench" {
         return run_bench(rest);
+    }
+    if command == "profile" {
+        return run_profile(rest);
     }
     if command == "mod" {
         return run_mod(rest);
@@ -835,7 +1285,7 @@ fn run() -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 return Ok(());
             }
-            Err(e) => return Err(format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message)),
+            Err(e) => return Err(legacy_error(std::path::Path::new(path), e)),
         }
     }
     if matches!(command.to_str(), Some("check-project" | "emit-project")) {
@@ -853,27 +1303,16 @@ fn run() -> Result<(), String> {
                 "usage: blazar <check-project [--json]|emit-project> <root.blz|blazar.toml>".into(),
             );
         };
-        match blazar::compile_project(std::path::Path::new(target_path)) {
-            Ok(rust) => {
-                if json_out {
-                    emit_json_diagnostics(&[])?;
-                } else if command == "emit-project" {
-                    io::stdout()
-                        .lock()
-                        .write_all(rust.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                if json_out {
-                    let obj = diag_json_obj(&e.file, e.line, e.code, &e.message);
-                    emit_json_diagnostics(&[obj])?;
-                    return Err(String::new());
-                }
-                return Err(format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message));
-            }
+        let target = std::path::Path::new(target_path);
+        if command == "check-project" {
+            let errors = blazar::check_project_all(target).err().unwrap_or_default();
+            return report(target, &errors, json_out);
         }
+        let rust = blazar::compile_project(target).map_err(|e| legacy_error(target, e))?;
+        return io::stdout()
+            .lock()
+            .write_all(rust.as_bytes())
+            .map_err(|e| e.to_string());
     }
     if command == "check" {
         let (target_path, json_out) = if path == "--json" {
@@ -890,30 +1329,11 @@ fn run() -> Result<(), String> {
         };
         let source = fs::read_to_string(target_path)
             .map_err(|err| format!("{}: {err}", target_path.to_string_lossy()))?;
-        return match blazar::compile(&source) {
-            Ok(_) => {
-                if json_out {
-                    emit_json_diagnostics(&[])?;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if json_out {
-                    let obj =
-                        diag_json_obj(&target_path.to_string_lossy(), e.line, e.code, &e.message);
-                    emit_json_diagnostics(&[obj])?;
-                    Err(String::new())
-                } else {
-                    Err(format!(
-                        "{}:{}: {}: {}",
-                        target_path.to_string_lossy(),
-                        e.line,
-                        e.code,
-                        e.message
-                    ))
-                }
-            }
-        };
+        let target = std::path::Path::new(target_path);
+        let errors = blazar::check_file_all(target, &source)
+            .err()
+            .unwrap_or_default();
+        return report(target, &errors, json_out);
     }
     let token = match command.to_str() {
         Some("emit") => blazar::TokenBinding::Fixture,
@@ -923,37 +1343,58 @@ fn run() -> Result<(), String> {
     let source =
         fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.to_string_lossy()))?;
     let mut optimize = true;
-    let choice = match options {
-        [] => None,
-        [flag] if flag == "--no-opt" => {
-            optimize = false;
-            None
+    let mut enforce_contracts = false;
+    let mut choice: Option<String> = None;
+    let mut oi = 0usize;
+    while oi < options.len() {
+        let flag = options[oi].to_string_lossy();
+        match flag.as_ref() {
+            "--no-opt" => optimize = false,
+            "--enforce-contracts" => enforce_contracts = true,
+            "--enforce-budgets" => {
+                return Err(
+                    "`--enforce-budgets` is not supported on `blazar emit` because standalone emitted Rust stays `#![forbid(unsafe_code)]`; use `blazar test`, `blazar bench`, `blazar build --enforce-budgets`, or `blazar run --enforce-budgets`"
+                        .into(),
+                );
+            }
+            "--profile" => {
+                oi += 1;
+                let p = options.get(oi).ok_or(usage)?;
+                let profile =
+                    fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.to_string_lossy()))?;
+                choice = Some(select(&source, &profile)?.to_string());
+            }
+            "--layout" => {
+                oi += 1;
+                let name = options.get(oi).ok_or(usage)?.to_str().ok_or(usage)?;
+                choice = Some(name.to_string());
+            }
+            _ => return Err(usage.into()),
         }
-        [flag, path] if flag == "--profile" => {
-            let profile =
-                fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
-            Some(select(&source, &profile)?)
-        }
-        [flag, name] if flag == "--layout" => Some(name.to_str().ok_or(usage)?),
-        _ => return Err(usage.into()),
-    };
-    let rust = if let Some(choice) = choice {
+        oi += 1;
+    }
+    let rust = if let Some(choice) = choice.as_deref() {
         let generated = blazar::compile_guided(&source, token, choice)
             .map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
         eprintln!("snapshot layout: {choice}");
         generated
     } else {
-        blazar::compile_with_token_and_opt(&source, token, optimize)
-            .map(|(rs, _)| rs)
-            .map_err(|e| {
-                format!(
-                    "{}:{}: {}: {}",
-                    path.to_string_lossy(),
-                    e.line,
-                    e.code,
-                    e.message
-                )
-            })?
+        blazar::compile_file_with_emit_options(
+            std::path::Path::new(path),
+            &source,
+            token,
+            optimize,
+            blazar::EmitOptions {
+                include_tests: false,
+                include_benches: false,
+                enforce_contracts,
+                enforce_budgets: false,
+                budget_external_alloc: false,
+                verify_asm_parity: false,
+            },
+        )
+        .map(|(rs, _)| rs)
+        .map_err(|e| legacy_error(std::path::Path::new(path), e))?
     };
     io::stdout()
         .lock()

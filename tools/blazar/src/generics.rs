@@ -1,12 +1,28 @@
 //! Phase 3b AST and explicit monomorphization plan for generics and trait constraints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::impl_trait::{AssignOp, BinOp, SelfMode};
+use crate::stdlib::Capability;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CapLineSpan {
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) pkg_name: String,
+    pub(crate) mod_id: String,
+    pub(crate) file: String,
+    pub(crate) allowed_caps: Option<BTreeSet<Capability>>,
+    /// Mangled function names declared in or imported by this module (`None` for single-file units).
+    pub(crate) visible_fns: Option<BTreeSet<String>>,
+    /// Packages reachable from `pkg_name` (`{pkg_name} ∪ transitive_deps`, `None` for single-file units).
+    pub(crate) visible_pkgs: Option<BTreeSet<String>>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct GenericsProgram {
     pub(crate) traits: Vec<GTraitDef>,
+    pub(crate) refinements: Vec<GRefinementDef>,
     pub(crate) structs: Vec<GStructDef>,
     pub(crate) enums: Vec<GEnumDef>,
     pub(crate) impls: Vec<GImplDef>,
@@ -16,12 +32,20 @@ pub(crate) struct GenericsProgram {
     /// Populated by `generics_check`: concrete monomorphized items ready for zero-generic Rust emission.
     pub(crate) struct_field_vis: HashMap<String, (String, HashMap<String, bool>)>,
     pub(crate) fn_owner_mod: HashMap<String, String>,
+    /// Per-module line spans in a linked unit carrying package provenance & capability ceilings.
+    pub(crate) cap_spans: Vec<CapLineSpan>,
+    /// Original source text for column-span resolution and machine-applicable fixes.
+    pub(crate) source_text: String,
+    /// Line threshold used by `query::QueryDb::check_module`: non-generic functions/impls before
+    /// this line are imported interface stubs whose empty `{}` bodies skip body-checking/mono.
+    pub(crate) stub_only_before_line: usize,
     pub(crate) mono: MonoPlan,
 }
 
 impl GenericsProgram {
     pub(crate) fn is_empty(&self) -> bool {
         self.traits.is_empty()
+            && self.refinements.is_empty()
             && self.structs.is_empty()
             && self.enums.is_empty()
             && self.impls.is_empty()
@@ -219,6 +243,31 @@ pub(crate) struct GMethodSig {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct GRefinementDef {
+    pub(crate) public: bool,
+    pub(crate) name: String,
+    pub(crate) base: GType,
+    pub(crate) predicate: GExpr,
+    pub(crate) pred_text: String,
+    pub(crate) line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContractClause {
+    pub(crate) expr: GExpr,
+    pub(crate) text: String,
+    pub(crate) line: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BudgetSpec {
+    pub(crate) max_heap_allocs: Option<u64>,
+    pub(crate) max_buffer_copies: Option<u64>,
+    pub(crate) max_alloc_bytes: Option<u64>,
+    pub(crate) line: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct GStructDef {
     pub(crate) public: bool,
     pub(crate) name: String,
@@ -266,6 +315,9 @@ pub(crate) struct GImplMethod {
     pub(crate) self_mode: SelfMode,
     pub(crate) params: Vec<(String, GType)>,
     pub(crate) ret: GType,
+    pub(crate) requires: Vec<ContractClause>,
+    pub(crate) ensures: Vec<ContractClause>,
+    pub(crate) budget: Option<BudgetSpec>,
     pub(crate) body: GBlock,
     pub(crate) line: usize,
 }
@@ -278,6 +330,12 @@ pub(crate) struct GParam {
     pub(crate) line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AsmKernelSpec {
+    pub(crate) spec: String,
+    pub(crate) line: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct GFnDef {
     pub(crate) public: bool,
@@ -286,6 +344,10 @@ pub(crate) struct GFnDef {
     pub(crate) params: Vec<GParam>,
     pub(crate) ret: GType,
     pub(crate) where_preds: Vec<WherePred>,
+    pub(crate) requires: Vec<ContractClause>,
+    pub(crate) ensures: Vec<ContractClause>,
+    pub(crate) budget: Option<BudgetSpec>,
+    pub(crate) asm_kernel: Option<AsmKernelSpec>,
     pub(crate) body: GBlock,
     pub(crate) line: usize,
 }
@@ -394,6 +456,17 @@ pub(crate) struct GExpr {
     pub(crate) kind: GExprKind,
 }
 
+impl GExpr {
+    /// A variable, `self`, or a field of one: reading it has no side effects.
+    pub(crate) fn is_place(&self) -> bool {
+        match &self.kind {
+            GExprKind::Var(_) | GExprKind::SelfVal => true,
+            GExprKind::FieldAccess { base, .. } => base.is_place(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinMethod {
     Plain,
@@ -407,6 +480,11 @@ pub(crate) enum BuiltinMethod {
     BytesPushByte,
     BytesExtendStr,
     BytesGetByte,
+    BytesFindByte,
+    BytesFindByte2,
+    BytesRfindByte,
+    BytesCountByte,
+    BytesFindJsonEscape,
     BytesIsEmpty,
     BytesToAsciiLowercase,
     BytesContains,
@@ -424,8 +502,14 @@ pub(crate) enum BuiltinMethod {
     StringPushStr,
     IntSaturatingAdd,
     IntSaturatingSub,
+    IntWrappingAdd,
+    IntWrappingSub,
+    IntWrappingMul,
     IntCheckedAdd,
     IntCheckedSub,
+    IntCheckedMul,
+    IntCheckedDiv,
+    IntCheckedRem,
     IntTryToI32,
     IntTryToI64,
     IntTryToU64,
@@ -447,6 +531,12 @@ pub(crate) enum BuiltinMethod {
     AtomicSub,
     AtomicCas,
     AtomicClone,
+    RefineGet,
+    RefineGetClone,
+    RefineIntoInner,
+    RefineAsStr,
+    RefineLen,
+    RefineIsEmpty,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +639,14 @@ pub(crate) enum GExprKind {
         variant: String,
         payload: GEnumLitPayload,
     },
+    RefineCheck {
+        ty_name: String,
+        arg: Box<GExpr>,
+    },
+    RefineConstNew {
+        ty_name: String,
+        arg: Box<GExpr>,
+    },
     Match {
         scrutinee: Box<GExpr>,
         arms: Vec<GMatchArm>,
@@ -585,12 +683,22 @@ pub(crate) enum GExprKind {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct MonoPlan {
+    pub(crate) refinements: Vec<MonoRefinement>,
     pub(crate) enums: Vec<MonoEnum>,
     pub(crate) structs: Vec<MonoStruct>,
     pub(crate) impls: Vec<MonoImpl>,
     pub(crate) functions: Vec<MonoFn>,
     pub(crate) tests: Vec<MonoTest>,
     pub(crate) benches: Vec<MonoBench>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MonoRefinement {
+    pub(crate) public: bool,
+    pub(crate) mangled_name: String,
+    pub(crate) base: GType,
+    pub(crate) predicate: GExpr,
+    pub(crate) pred_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -645,6 +753,9 @@ pub(crate) struct MonoImplMethod {
     pub(crate) self_mode: SelfMode,
     pub(crate) params: Vec<(String, GType)>,
     pub(crate) ret: GType,
+    pub(crate) requires: Vec<ContractClause>,
+    pub(crate) ensures: Vec<ContractClause>,
+    pub(crate) budget: Option<BudgetSpec>,
     pub(crate) body: GBlock,
 }
 
@@ -654,5 +765,9 @@ pub(crate) struct MonoFn {
     pub(crate) mangled_name: String,
     pub(crate) params: Vec<GParam>,
     pub(crate) ret: GType,
+    pub(crate) requires: Vec<ContractClause>,
+    pub(crate) ensures: Vec<ContractClause>,
+    pub(crate) budget: Option<BudgetSpec>,
+    pub(crate) asm_kernel: Option<AsmKernelSpec>,
     pub(crate) body: GBlock,
 }

@@ -301,52 +301,38 @@ mod unix_e2e {
     #[test]
     fn end_to_end_upgrade_check_install_and_tamper_rejection() {
         let platform = TargetPlatform::detect().unwrap();
-        let target_ver = SemVer::parse("0.2.0").unwrap();
+        let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let target_ver = SemVer::parse(&format!("{}.{}.0", current_ver.major, current_ver.minor + 1)).unwrap();
+        let v_tamper = SemVer::parse(&format!("{}.{}.1", current_ver.major, current_ver.minor + 1)).unwrap();
+        let v_broken = SemVer::parse(&format!("{}.{}.2", current_ver.major, current_ver.minor + 1)).unwrap();
         let stem = platform.archive_stem(&target_ver);
         let archive_name = platform.archive_name(&target_ver);
+        let banner = format!("blazar {target_ver}");
 
         let work = unique_dir("e2e");
         let good_archive = make_tar_gz(
             &work.join("good"),
             &stem,
-            "#!/bin/sh\necho \"blazar 0.2.0 (edition 2026, compat >= 0.1, test/test)\"\n",
+            &format!("#!/bin/sh\necho \"{banner} (edition 2026, compat >= 0.1, test/test)\"\n"),
         );
         let good_sha = sha256_hex(&good_archive);
 
         let mut routes = BTreeMap::new();
-        routes.insert(
-            "/latest.json".to_string(),
-            br#"{"tag_name":"v0.2.0"}"#.to_vec(),
-        );
-        routes.insert(
-            "/v0.2.0/SHA256SUMS".to_string(),
-            format!("{good_sha}  {archive_name}\n").into_bytes(),
-        );
-        routes.insert(format!("/v0.2.0/{archive_name}"), good_archive.clone());
+        routes.insert("/latest.json".to_string(), format!("{{\"tag_name\":\"v{target_ver}\"}}").into_bytes());
+        routes.insert(format!("/v{target_ver}/SHA256SUMS"), format!("{good_sha}  {archive_name}\n").into_bytes());
+        routes.insert(format!("/v{target_ver}/{archive_name}"), good_archive.clone());
 
-        let v_tamper = SemVer::parse("0.2.1").unwrap();
         let tamper_name = platform.archive_name(&v_tamper);
         routes.insert(
-            "/v0.2.1/SHA256SUMS".to_string(),
-            format!(
-                "0000000000000000000000000000000000000000000000000000000000000000  {tamper_name}\n"
-            )
-            .into_bytes(),
+            format!("/v{v_tamper}/SHA256SUMS"),
+            format!("0000000000000000000000000000000000000000000000000000000000000000  {tamper_name}\n").into_bytes(),
         );
-        routes.insert(format!("/v0.2.1/{tamper_name}"), good_archive);
+        routes.insert(format!("/v{v_tamper}/{tamper_name}"), good_archive);
 
-        let v_broken = SemVer::parse("0.2.2").unwrap();
         let broken_name = platform.archive_name(&v_broken);
-        let broken_arc = make_tar_gz(
-            &work.join("broken022"),
-            &platform.archive_stem(&v_broken),
-            "#!/bin/sh\nexit 42\n",
-        );
-        routes.insert(
-            "/v0.2.2/SHA256SUMS".to_string(),
-            format!("{}  {broken_name}\n", sha256_hex(&broken_arc)).into_bytes(),
-        );
-        routes.insert(format!("/v0.2.2/{broken_name}"), broken_arc);
+        let broken_arc = make_tar_gz(&work.join("broken"), &platform.archive_stem(&v_broken), "#!/bin/sh\nexit 42\n");
+        routes.insert(format!("/v{v_broken}/SHA256SUMS"), format!("{}  {broken_name}\n", sha256_hex(&broken_arc)).into_bytes());
+        routes.insert(format!("/v{v_broken}/{broken_name}"), broken_arc);
 
         let server = LocalReleaseServer::start(routes);
         let install_dir = work.join("install-bin");
@@ -358,7 +344,7 @@ mod unix_e2e {
             repo: DEFAULT_RELEASE_REPO.to_string(),
             base_url: Some(server.base_url.clone()),
             install_dir: Some(install_dir.clone()),
-            current_version: SemVer::parse("0.1.0").unwrap(),
+            current_version: current_ver,
             platform,
             auth_token: None,
         };
@@ -366,7 +352,7 @@ mod unix_e2e {
         assert_eq!(
             outcome,
             UpgradeOutcome::UpdateAvailable {
-                current: SemVer::parse("0.1.0").unwrap(),
+                current: current_ver,
                 latest: target_ver,
                 archive: archive_name.clone(),
             }
@@ -377,19 +363,13 @@ mod unix_e2e {
         upgrade_opts.check_only = false;
         let upgraded = execute_upgrade(&upgrade_opts).unwrap();
         match upgraded {
-            UpgradeOutcome::Upgraded {
-                from,
-                to,
-                install_path,
-                sha256,
-                ..
-            } => {
-                assert_eq!(from, SemVer::parse("0.1.0").unwrap());
+            UpgradeOutcome::Upgraded { from, to, install_path, sha256, .. } => {
+                assert_eq!(from, current_ver);
                 assert_eq!(to, target_ver);
                 assert_eq!(sha256, good_sha);
                 let out = Command::new(&install_path).arg("version").output().unwrap();
                 assert!(out.status.success());
-                assert!(String::from_utf8_lossy(&out.stdout).contains("blazar 0.2.0"));
+                assert!(String::from_utf8_lossy(&out.stdout).contains(&banner));
             }
             other => panic!("expected Upgraded, got {other:?}"),
         }
@@ -398,55 +378,31 @@ mod unix_e2e {
         same_opts.current_version = target_ver;
         assert_eq!(
             execute_upgrade(&same_opts).unwrap(),
-            UpgradeOutcome::UpToDate {
-                current: target_ver,
-                latest: target_ver,
-            }
+            UpgradeOutcome::UpToDate { current: target_ver, latest: target_ver }
         );
 
         let mut tampered_opts = upgrade_opts.clone();
-        tampered_opts.target_version = Some("0.2.1".to_string());
+        tampered_opts.target_version = Some(v_tamper.to_string());
         let err = execute_upgrade(&tampered_opts).unwrap_err();
         assert!(err.contains("SHA-256 checksum mismatch"), "err: {err}");
         let installed_bin = install_dir.join("blazar");
-        let after_tamper = Command::new(&installed_bin)
-            .arg("version")
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&after_tamper.stdout).contains("blazar 0.2.0"));
+        assert!(String::from_utf8_lossy(&Command::new(&installed_bin).arg("version").output().unwrap().stdout).contains(&banner));
 
         let mut broken_opts = upgrade_opts.clone();
-        broken_opts.target_version = Some("0.2.2".to_string());
+        broken_opts.target_version = Some(v_broken.to_string());
         let err = execute_upgrade(&broken_opts).unwrap_err();
         assert!(err.contains("smoke check"), "err: {err}");
-        let after_broken = Command::new(&installed_bin)
-            .arg("version")
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&after_broken.stdout).contains("blazar 0.2.0"));
+        assert!(String::from_utf8_lossy(&Command::new(&installed_bin).arg("version").output().unwrap().stdout).contains(&banner));
 
         let bin = env!("CARGO_BIN_EXE_blazar");
         let cli_out = Command::new(bin)
-            .args([
-                "upgrade",
-                "--check",
-                "--base-url",
-                &server.base_url,
-                "--json",
-            ])
+            .args(["upgrade", "--check", "--base-url", &server.base_url, "--json"])
             .output()
             .expect("run blazar upgrade --check");
-        assert!(
-            cli_out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&cli_out.stderr)
-        );
+        assert!(cli_out.status.success(), "stderr: {}", String::from_utf8_lossy(&cli_out.stderr));
         let stdout = String::from_utf8_lossy(&cli_out.stdout);
-        assert!(
-            stdout.contains("\"status\":\"update_available\""),
-            "stdout: {stdout}"
-        );
-        assert!(stdout.contains("\"latest\":\"0.2.0\""), "stdout: {stdout}");
+        assert!(stdout.contains("\"status\":\"update_available\""), "stdout: {stdout}");
+        assert!(stdout.contains(&format!("\"latest\":\"{target_ver}\"")), "stdout: {stdout}");
 
         let _ = fs::remove_dir_all(&work);
     }

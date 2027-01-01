@@ -6,11 +6,17 @@
 //! - `W-VET-003`: unreachable statement after `return`, `break`, or `continue`
 //! - `W-VET-004`: ignored `Result` value in expression statement
 //! - `W-VET-005`: single-arm `select` without `timeout` or `default`
+//! - `W-CAP-001`: package omits explicit `caps = [...]` under `--strict-caps` (non-`full` profile)
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::generics::*;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VetOptions {
+    pub strict_caps: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VetWarning {
@@ -36,8 +42,39 @@ pub fn vet_source(file: &str, source: &str) -> Result<Vec<VetWarning>, String> {
 }
 
 pub fn vet_path(path: &Path) -> Result<Vec<VetWarning>, String> {
+    vet_path_with_options(path, VetOptions::default())
+}
+
+pub fn vet_path_with_options(path: &Path, opts: VetOptions) -> Result<Vec<VetWarning>, String> {
     let program = crate::check_program_path(path)?;
-    Ok(vet_generics(&program.generics, &path.display().to_string()))
+    let mut warnings = vet_generics(&program.generics, &path.display().to_string());
+    if opts.strict_caps {
+        let manifest_path = crate::modules::find_enclosing_manifest(path);
+        if let Some(mpath) = manifest_path {
+            let manifests = crate::modules::load_manifest_graph_manifests(&mpath)
+                .map_err(|e| format!("{}:{}: {}: {}", e.file, e.line, e.code, e.message))?;
+            for (pkg_manifest_path, manifest) in manifests {
+                if manifest.profile.as_deref() != Some("full") && manifest.caps.is_none() {
+                    warnings.push(VetWarning {
+                        file: pkg_manifest_path.display().to_string(),
+                        line: 1,
+                        code: "W-CAP-001",
+                        message: format!(
+                            "package `{}` omits `caps = [...]` in `blazar.toml` (declare an explicit capability ceiling, e.g. `caps = []`)",
+                            manifest.name
+                        ),
+                    });
+                }
+            }
+            warnings.sort_by(|a, b| {
+                a.file
+                    .cmp(&b.file)
+                    .then(a.line.cmp(&b.line))
+                    .then(a.code.cmp(b.code))
+            });
+        }
+    }
+    Ok(warnings)
 }
 
 fn vet_generics(prog: &GenericsProgram, file: &str) -> Vec<VetWarning> {

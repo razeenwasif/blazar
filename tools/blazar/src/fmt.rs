@@ -467,7 +467,7 @@ fn tokenize_line(code: &str) -> Vec<Tok> {
         }
         if let Some(op2) = [
             b"::", b"->", b"=>", b"..", b"==", b"!=", b"<=", b">=", b"&&", b"||", b"+=", b"-=",
-            b"*=", b"/=", b"+%", b"-%", b"*%",
+            b"<<", b">>", b"*=", b"/=", b"+%", b"-%", b"*%",
         ]
         .iter()
         .find(|op| rest_bytes.starts_with(op.as_slice()))
@@ -502,7 +502,7 @@ fn classify_generics(toks: &mut [Tok]) {
                     toks[i - 1].text.as_str(),
                     "if" | "while" | "return" | "let" | "in" | "else" | "match"
                 );
-            if prev_allows && !prev_is_kw && find_matching_angle(toks, i).is_some() {
+            if prev_allows && !prev_is_kw && find_matching_angle(toks, i, stack.len()).is_some() {
                 stack.push(i);
             }
         } else if toks[i].text == ">" {
@@ -510,13 +510,21 @@ fn classify_generics(toks: &mut [Tok]) {
                 toks[open_idx].kind = TokKind::GenericOpen;
                 toks[i].kind = TokKind::GenericClose;
             }
+        } else if toks[i].text == ">>" && stack.len() >= 2 {
+            // Closes two nested lists, as in `Vec<Vec<u64>>`; otherwise it is a shift.
+            for open_idx in stack.split_off(stack.len() - 2) {
+                toks[open_idx].kind = TokKind::GenericOpen;
+            }
+            toks[i].kind = TokKind::GenericClose;
         } else if matches!(toks[i].text.as_str(), ";" | "{" | "}") {
             stack.clear();
         }
     }
 }
 
-fn find_matching_angle(toks: &[Tok], open_idx: usize) -> Option<usize> {
+/// `enclosing` counts the generic lists already open around `open_idx`, which tells the `>>` in
+/// `Vec<Vec<u64>>` from the shift in `a < b >> 1`.
+fn find_matching_angle(toks: &[Tok], open_idx: usize, enclosing: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (j, tok) in toks.iter().enumerate().skip(open_idx) {
         match tok.text.as_str() {
@@ -527,7 +535,13 @@ fn find_matching_angle(toks: &[Tok], open_idx: usize) -> Option<usize> {
                     return Some(j);
                 }
             }
-            ";" | "{" | "}" | "==" | "!=" | "&&" | "||" => return None,
+            ">>" if enclosing + depth >= 2 => {
+                depth = depth.saturating_sub(2);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            ";" | "{" | "}" | "==" | "!=" | "&&" | "||" | "<<" | ">>" | "^" => return None,
             _ => {}
         }
     }
@@ -548,6 +562,9 @@ fn is_binary_op(s: &str) -> bool {
             | "*"
             | "/"
             | "%"
+            | "^"
+            | "<<"
+            | ">>"
             | "&&"
             | "||"
             | "+="
@@ -589,6 +606,9 @@ fn is_unary_context(toks: &[Tok], idx: usize) -> bool {
             | "*"
             | "/"
             | "%"
+            | "^"
+            | "<<"
+            | ">>"
             | "&&"
             | "||"
             | "->"
@@ -721,6 +741,31 @@ pub fn sum<T: Clone>(xs: Vec<u64>, n: u64) -> u64 { // header
         let once = format_source(messy);
         assert_eq!(once, expected);
         assert_eq!(format_source(&once), once, "formatter must be idempotent");
+    }
+
+    #[test]
+    fn spaces_shifts_without_breaking_nested_generics() {
+        for (code, want) in [
+            ("a>>3^a<<2", "a >> 3 ^ a << 2"),
+            ("a<<2>>1", "a << 2 >> 1"),
+            (
+                "if a<b>>1 { c } else { d }",
+                "if a < b >> 1 { c } else { d }",
+            ),
+            ("let x: u64 = a>>1<b;", "let x: u64 = a >> 1 < b;"),
+            ("a>> -b", "a >> -b"),
+            (
+                "let v:Vec<Vec<u64>>=x>>1;",
+                "let v: Vec<Vec<u64>> = x >> 1;",
+            ),
+            (
+                "fn f(m:Map<u64,Vec<Vec<u64>>>)->Option<Vec<u64>> {",
+                "fn f(m: Map<u64, Vec<Vec<u64>>>) -> Option<Vec<u64>> {",
+            ),
+        ] {
+            assert_eq!(format_code_line(code), want);
+            assert_eq!(format_code_line(want), want, "not stable");
+        }
     }
 
     #[test]

@@ -116,14 +116,10 @@ fn main() {
     fs::write(dir.join("src/main.rs"), &rust).unwrap();
     fs::write(
         dir.join("Cargo.toml"),
-        r#"[workspace]
-[package]
-name="blazar"
-version="0.1.0"
-edition="2024"
-[dependencies]
-ghost-cell={version="=0.2.6",default-features=false}
-"#,
+        format!(
+            "[workspace]\n[package]\nname=\"blazar\"\nversion=\"{}\"\nedition=\"2024\"\n[dependencies]\nghost-cell={{version=\"=0.2.6\",default-features=false}}\n",
+            env!("CARGO_PKG_VERSION"),
+        ),
     )
     .unwrap();
     fs::write(dir.join("Cargo.lock"), include_str!("../Cargo.lock")).unwrap();

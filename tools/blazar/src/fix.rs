@@ -83,11 +83,19 @@ pub fn fix_manifest_source(file: &str, source: &str) -> (String, Vec<FixAction>)
     let mut has_blazar = false;
     let mut has_edition = false;
     let mut in_pkg = false;
+    let mut in_multiline_array = false;
     let mut insert_after: Option<usize> = None;
     let lines: Vec<&str> = source.lines().collect();
 
     for (idx, raw) in lines.iter().enumerate() {
         let trimmed = raw.split('#').next().unwrap_or("").trim();
+        if in_multiline_array {
+            insert_after = Some(idx);
+            if trimmed.contains(']') {
+                in_multiline_array = false;
+            }
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_pkg = trimmed == "[package]";
             if in_pkg {
@@ -95,13 +103,17 @@ pub fn fix_manifest_source(file: &str, source: &str) -> (String, Vec<FixAction>)
             }
             continue;
         }
-        if in_pkg && let Some((k, _)) = trimmed.split_once('=') {
+        if in_pkg && let Some((k, v)) = trimmed.split_once('=') {
             match k.trim() {
                 "blazar" => has_blazar = true,
                 "edition" => has_edition = true,
                 _ => {}
             }
             insert_after = Some(idx);
+            let vt = v.trim();
+            if vt.starts_with('[') && !vt.contains(']') {
+                in_multiline_array = true;
+            }
         }
     }
 

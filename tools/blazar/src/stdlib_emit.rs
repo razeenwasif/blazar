@@ -14,6 +14,7 @@ pub(crate) fn emit_std_module(name: &str) -> &'static str {
         "http" => MOD_HTTP,
         "cli" => MOD_CLI,
         "sync" => MOD_SYNC,
+        "testing" => MOD_TESTING,
         _ => "",
     }
 }
@@ -545,6 +546,241 @@ const MOD_SYNC: &str = r#"mod __blz_std_sync {
         ::std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1)
     }
     pub fn yield_now() { ::std::thread::yield_now(); }
+}
+
+"#;
+
+const MOD_TESTING: &str = r#"mod __blz_std_testing {
+    use ::std::cell::RefCell;
+    use ::std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    #[derive(Default)]
+    struct TapeState {
+        bytes: Vec<u8>,
+        cursor: usize,
+        max_read: usize,
+        used: bool,
+    }
+    impl TapeState {
+        fn reset(&mut self, bytes: Vec<u8>) {
+            self.bytes = bytes;
+            self.cursor = 0;
+            self.max_read = 0;
+            self.used = false;
+        }
+        fn next_byte(&mut self) -> u8 {
+            self.used = true;
+            let b = self.bytes.get(self.cursor).copied().unwrap_or(0);
+            self.cursor = self.cursor.saturating_add(1);
+            if self.cursor > self.max_read { self.max_read = self.cursor; }
+            b
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut buf = [0u8; 8];
+            for s in &mut buf { *s = self.next_byte(); }
+            u64::from_le_bytes(buf)
+        }
+        fn next_i64(&mut self) -> i64 {
+            let mut buf = [0u8; 8];
+            for s in &mut buf { *s = self.next_byte(); }
+            i64::from_le_bytes(buf)
+        }
+        fn next_range(&mut self, lo: u64, hi: u64) -> u64 {
+            if hi <= lo { self.used = true; return lo; }
+            let span = hi - lo;
+            if span == u64::MAX { self.next_u64() } else { lo + (self.next_u64() % (span + 1)) }
+        }
+        fn next_bytes(&mut self, max_len: u64) -> Vec<u8> {
+            let cap = max_len.min(4096);
+            let len = if cap == 0 {
+                self.used = true;
+                0usize
+            } else if cap <= 255 {
+                ((self.next_byte() as u64) % (cap + 1)) as usize
+            } else {
+                self.next_range(0, cap) as usize
+            };
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len { out.push(self.next_byte()); }
+            out
+        }
+    }
+
+    struct ModelExp {
+        max_states: usize,
+        max_depth: usize,
+        visited: BTreeSet<String>,
+        queue: VecDeque<(String, usize, Vec<String>)>,
+        cur_depth: usize,
+        cur_trace: Vec<String>,
+        truncated: bool,
+    }
+    impl ModelExp {
+        fn new(init: String, max_states: u64, max_depth: u64) -> Self {
+            let mut visited = BTreeSet::new();
+            let mut queue = VecDeque::new();
+            visited.insert(init.clone());
+            queue.push_back((init, 0, Vec::new()));
+            Self {
+                max_states: (max_states as usize).clamp(1, 200_000),
+                max_depth: (max_depth as usize).min(256),
+                visited,
+                queue,
+                cur_depth: 0,
+                cur_trace: Vec::new(),
+                truncated: false,
+            }
+        }
+        fn pop(&mut self) -> Option<String> {
+            let (k, d, t) = self.queue.pop_front()?;
+            self.cur_depth = d;
+            self.cur_trace = t;
+            Some(k)
+        }
+        fn push(&mut self, next: String, label: String) -> bool {
+            if self.visited.contains(&next) { return false; }
+            let nd = self.cur_depth + 1;
+            if nd > self.max_depth || self.visited.len() >= self.max_states {
+                self.truncated = true;
+                return false;
+            }
+            self.visited.insert(next.clone());
+            let mut tr = self.cur_trace.clone();
+            tr.push(label);
+            self.queue.push_back((next, nd, tr));
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct ModelReg { next_id: u64, map: BTreeMap<u64, ModelExp> }
+
+    thread_local! {
+        static TAPE: RefCell<TapeState> = RefCell::new(TapeState::default());
+        static MODELS: RefCell<ModelReg> = RefCell::new(ModelReg::default());
+    }
+
+    fn __blz_splitmix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn __blz_generate_case_bytes(seed: u64, case_idx: u64, len: usize) -> Vec<u8> {
+        let s0 = __blz_splitmix64(seed ^ 0x9e37_79b9_7f4a_7c15);
+        let c0 = __blz_splitmix64(case_idx.wrapping_add(1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        let mut state = s0.wrapping_add(c0);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let word = __blz_splitmix64(state);
+            for b in word.to_le_bytes() { if out.len() < len { out.push(b); } }
+        }
+        out
+    }
+
+    pub fn __blz_encode_token(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(4 + bytes.len() * 2);
+        out.push_str("bt1_");
+        for &b in bytes { out.push_str(&format!("{b:02x}")); }
+        out
+    }
+
+    pub fn __blz_decode_token(token: &str) -> Result<Vec<u8>, String> {
+        let trimmed = token.trim();
+        let Some(hex) = trimmed.strip_prefix("bt1_") else {
+            return Err(format!("invalid replay token `{trimmed}`"));
+        };
+        if hex.len() % 2 != 0 || hex.len() / 2 > 65536 {
+            return Err(format!("invalid replay token length `{trimmed}`"));
+        }
+        let nib = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        let raw = hex.as_bytes();
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        let mut i = 0;
+        while i < raw.len() {
+            let hi = nib(raw[i]).ok_or_else(|| format!("invalid hex in `{trimmed}`"))?;
+            let lo = nib(raw[i + 1]).ok_or_else(|| format!("invalid hex in `{trimmed}`"))?;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        Ok(out)
+    }
+
+    pub fn __blz_reset(bytes: Vec<u8>) {
+        TAPE.with(|t| t.borrow_mut().reset(bytes));
+        MODELS.with(|m| { let mut r = m.borrow_mut(); r.next_id = 0; r.map.clear(); });
+    }
+    pub fn __blz_was_used() -> bool { TAPE.with(|t| t.borrow().used) }
+    pub fn __blz_consumed() -> Vec<u8> {
+        TAPE.with(|t| { let b = t.borrow(); let n = b.max_read.min(b.bytes.len()); b.bytes[..n].to_vec() })
+    }
+
+    pub fn tape_u64() -> u64 { TAPE.with(|t| t.borrow_mut().next_u64()) }
+    pub fn tape_i64() -> i64 { TAPE.with(|t| t.borrow_mut().next_i64()) }
+    pub fn tape_bool() -> bool { TAPE.with(|t| (t.borrow_mut().next_byte() & 1) == 1) }
+    pub fn tape_range(lo: u64, hi: u64) -> u64 { TAPE.with(|t| t.borrow_mut().next_range(lo, hi)) }
+    pub fn tape_bytes(max_len: u64) -> Vec<u8> { TAPE.with(|t| t.borrow_mut().next_bytes(max_len)) }
+    pub fn tape_ascii_str(max_len: u64) -> String {
+        let raw = tape_bytes(max_len);
+        raw.into_iter().map(|b| (32 + (b % 95)) as char).collect()
+    }
+    pub fn tape_load_token(token: impl AsRef<str>) -> Result<(), String> {
+        let bytes = __blz_decode_token(token.as_ref())?;
+        TAPE.with(|t| { let mut b = t.borrow_mut(); b.reset(bytes); });
+        Ok(())
+    }
+    pub fn tape_load_seed(seed: u64) {
+        let bytes = __blz_generate_case_bytes(seed, 0, 256);
+        TAPE.with(|t| { let mut b = t.borrow_mut(); b.reset(bytes); });
+    }
+    pub fn tape_token() -> String { __blz_encode_token(&__blz_consumed()) }
+
+    pub fn model_new(init_key: impl AsRef<str>, max_states: u64, max_depth: u64) -> u64 {
+        MODELS.with(|m| {
+            let mut r = m.borrow_mut();
+            r.next_id += 1;
+            let id = r.next_id;
+            r.map.insert(id, ModelExp::new(init_key.as_ref().to_string(), max_states, max_depth));
+            id
+        })
+    }
+    pub fn model_pop(id: u64) -> Option<String> {
+        MODELS.with(|m| m.borrow_mut().map.get_mut(&id).and_then(ModelExp::pop))
+    }
+    pub fn model_push(id: u64, next_key: impl AsRef<str>, label: impl AsRef<str>) -> bool {
+        MODELS.with(|m| {
+            m.borrow_mut().map.get_mut(&id).is_some_and(|e| e.push(next_key.as_ref().to_string(), label.as_ref().to_string()))
+        })
+    }
+    pub fn model_depth(id: u64) -> u64 {
+        MODELS.with(|m| m.borrow().map.get(&id).map(|e| e.cur_depth as u64).unwrap_or(0))
+    }
+    pub fn model_visited(id: u64) -> u64 {
+        MODELS.with(|m| m.borrow().map.get(&id).map(|e| e.visited.len() as u64).unwrap_or(0))
+    }
+    pub fn model_trace(id: u64) -> Vec<String> {
+        MODELS.with(|m| m.borrow().map.get(&id).map(|e| e.cur_trace.clone()).unwrap_or_default())
+    }
+    pub fn model_truncated(id: u64) -> bool {
+        MODELS.with(|m| m.borrow().map.get(&id).map(|e| e.truncated).unwrap_or(false))
+    }
+    pub fn model_fail(id: u64, msg: impl AsRef<str>) {
+        let summary = MODELS.with(|m| {
+            if let Some(e) = m.borrow().map.get(&id) {
+                let tr = if e.cur_trace.is_empty() { "<initial>".to_string() } else { e.cur_trace.join(" -> ") };
+                format!("model invariant failed: {} (depth={}, visited={}, trace=[{tr}])", msg.as_ref(), e.cur_depth, e.visited.len())
+            } else {
+                format!("model invariant failed: {}", msg.as_ref())
+            }
+        });
+        panic!("{summary}");
+    }
 }
 
 "#;
