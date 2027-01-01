@@ -1,28 +1,28 @@
 class Blazar < Formula
   desc "Safe, fast, Go-inspired compiled language targeting zero-unsafe Rust 2024"
   homepage "https://github.com/razeenwasif/blazar"
-  version "0.1.0"
+  version "0.2.0"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/razeenwasif/blazar/releases/download/v0.1.0/blazar-0.1.0-darwin-arm64.tar.gz"
-      sha256 "4c33567d5767a1368e1df9d4a1fec0071b9f1e8c3c0e63a759ad6cf5700a2c4e"
+      url "https://github.com/razeenwasif/blazar/releases/download/v0.2.0/blazar-0.2.0-darwin-arm64.tar.gz"
+      sha256 "e1af977da54b5918c59fa8a679c9ed59840af7a86e34b3a8f63f3eb29d3e6aea"
     end
     on_intel do
-      url "https://github.com/razeenwasif/blazar/releases/download/v0.1.0/blazar-0.1.0-darwin-x64.tar.gz"
-      sha256 "9060291dd1c44479b90751f6a014b8b0b3aa93dbb51886295ffaf8a4625bd225"
+      url "https://github.com/razeenwasif/blazar/releases/download/v0.2.0/blazar-0.2.0-darwin-x64.tar.gz"
+      sha256 "dd09a3312563cb53610509b95bcef5584c3a87f274c6c4f49acbbb4e4939fb7c"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/razeenwasif/blazar/releases/download/v0.1.0/blazar-0.1.0-linux-arm64.tar.gz"
-      sha256 "0fe03f330ff995f16e9d5fe56c65f50e8f66a04aa05853edd90db68c641b8ab2"
+      url "https://github.com/razeenwasif/blazar/releases/download/v0.2.0/blazar-0.2.0-linux-arm64.tar.gz"
+      sha256 "44b07d11e40b43c712d2c71347cdc8fbc59166cc047aafd8e8650fe5e1edea36"
     end
     on_intel do
-      url "https://github.com/razeenwasif/blazar/releases/download/v0.1.0/blazar-0.1.0-linux-x64.tar.gz"
-      sha256 "716a367186779cb0d42e2beb6f2983dc303cc17980ee340fc2bf3b986b11b12c"
+      url "https://github.com/razeenwasif/blazar/releases/download/v0.2.0/blazar-0.2.0-linux-x64.tar.gz"
+      sha256 "a8fa6724867c8a1c1482760fda11a10e6074a77b1b7aeca64f563ca5e02eeddd"
     end
   end
 
